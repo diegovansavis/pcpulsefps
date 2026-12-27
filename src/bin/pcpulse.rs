@@ -1,0 +1,955 @@
+//! PCPulse FPS - app de bandeja + overlay transparente (Rust, Win32/GDI+).
+#![windows_subsystem = "windows"]
+
+use pcpulse::config::Config;
+use pcpulse::fps_client::{self, FpsState};
+use pcpulse::gdi::{self, Canvas, FPS_RED, GRAPH_FILL, WHITE};
+use pcpulse::hardware::{self, Info, Sensors};
+use pcpulse::update;
+use std::collections::VecDeque;
+use std::os::windows::ffi::OsStrExt;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+unsafe extern "system" {
+    fn SetProcessDPIAware() -> i32;
+}
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, ShellExecuteW, NOTIFYICONDATAW, *};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const APP_NAME: &str = "PCPulse FPS";
+const TRAY_CLASS: &str = "PCPulseTrayWnd";
+const OVERLAY_CLASS: &str = "PCPulseOverlayWnd";
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_UPDATE_GO: u32 = WM_APP + 2;
+const WM_UPDATE_NONE: u32 = WM_APP + 3;
+const WM_UPDATE_FAIL: u32 = WM_APP + 4;
+const TIMER_RENDER: usize = 1;
+const TIMER_HOVER: usize = 2;
+const TIMER_INIT_UPDATE: usize = 3;
+const MENU_OVERLAY: u32 = 101;
+const MENU_LOCK: u32 = 102;
+const MENU_STARTUP: u32 = 103;
+const MENU_UPDATE: u32 = 104;
+const MENU_LOG: u32 = 105;
+const MENU_EXIT: u32 = 106;
+
+struct Ui {
+    cfg: Config,
+    hwnd_tray: HWND,
+    hwnd_overlay: HWND,
+    hicon: HICON,
+    sensors: Arc<Mutex<Sensors>>,
+    info: Info,
+    fps: Arc<Mutex<FpsState>>,
+    fps_smooth: f32,
+    fps_hist: VecDeque<f32>,
+    overlay_visible: bool,
+    hover: bool,
+    interactive: bool,
+    mouse_down: bool,
+    dragging: bool,
+    drag_start_cursor: POINT,
+    drag_start_loc: POINT,
+    loc: Option<POINT>,
+    width: i32,
+    height: i32,
+    close_rect: (i32, i32, i32, i32),
+    update_version: String,
+}
+
+unsafe impl Send for Ui {}
+static UI: OnceLock<Mutex<Ui>> = OnceLock::new();
+fn ui() -> &'static Mutex<Ui> {
+    UI.get().expect("UI")
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn copy_wide(dst: &mut [u16], s: &str) {
+    for (i, c) in s.encode_utf16().take(dst.len().saturating_sub(1)).enumerate() {
+        dst[i] = c;
+    }
+}
+
+// ---------------------------------------------------------------- tray icon
+
+fn make_nid(hwnd: HWND, hicon: HICON) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = hicon;
+    nid
+}
+
+fn set_tray_tip(hwnd: HWND, hicon: HICON, visible: bool) {
+    let mut nid = make_nid(hwnd, hicon);
+    let tip = if visible {
+        "PCPulse FPS - overlay ativo (botao direito: opcoes)"
+    } else {
+        "PCPulse FPS - overlay oculto (botao direito: mostrar)"
+    };
+    copy_wide(&mut nid.szTip, tip);
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn tray_balloon(hwnd: HWND, hicon: HICON, title: &str, text: &str) {
+    let mut nid = make_nid(hwnd, hicon);
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    copy_wide(&mut nid.szInfoTitle, title);
+    copy_wide(&mut nid.szInfo, text);
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+// ---------------------------------------------------------------- registro
+
+fn startup_enabled() -> bool {
+    let sub = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let name = wide("PCPulseFPS");
+    unsafe {
+        let mut h: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut h) != 0 {
+            return false;
+        }
+        let ok = RegQueryValueExW(h, name.as_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), &mut 0) == 0;
+        RegCloseKey(h);
+        ok
+    }
+}
+
+fn set_startup(on: bool) -> bool {
+    let sub = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let name = wide("PCPulseFPS");
+    unsafe {
+        let mut h: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut h) != 0 {
+            return false;
+        }
+        let ok = if on {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let cmd = format!("\"{}\" --tray", exe.display());
+            let w = wide(&cmd);
+            RegSetValueExW(h, name.as_ptr(), 0, REG_SZ, w.as_ptr().cast(), (w.len() * 2) as u32) == 0
+        } else {
+            let rc = RegDeleteValueW(h, name.as_ptr());
+            rc == 0 || rc == 2
+        };
+        RegCloseKey(h);
+        ok
+    }
+}
+
+// ---------------------------------------------------------------- overlay
+
+fn foreground_exe() -> Option<String> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let hp = windows_sys::Win32::System::Threading::OpenProcess(0x1000, 0, pid);
+        if hp.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let ok = windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(hp, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(hp);
+        if ok == 0 {
+            return None;
+        }
+        let p = pcpulse::win::from_wide(&buf[..len as usize]);
+        p.rsplit(['\\', '/']).next().map(|s| s.to_string())
+    }
+}
+
+fn fmt_temp(v: Option<f32>) -> String {
+    match v {
+        Some(t) if t > 0.0 => format!("{:.0}°C", t),
+        _ => "--".to_string(),
+    }
+}
+
+fn fmt_clock(v: Option<u32>) -> String {
+    match v {
+        Some(c) if c > 0 => format!("{} MHz", c),
+        _ => "--".to_string(),
+    }
+}
+
+fn fmt_opt(v: Option<f32>, suffix: &str) -> String {
+    match v {
+        Some(x) if x.is_finite() => format!("{:.0}{}", x, suffix),
+        _ => "--".to_string(),
+    }
+}
+
+fn set_click_through(hwnd: HWND, through: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let bit = WS_EX_TRANSPARENT as isize;
+        let want = if through { ex | bit } else { ex & !bit };
+        if want == ex {
+            return;
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+        SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
+fn clamp_loc(mut p: POINT, w: i32, h: i32) -> POINT {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        p.x = p.x.clamp(vx, (vx + vw - w).max(vx));
+        p.y = p.y.clamp(vy, (vy + vh - h).max(vy));
+    }
+    p
+}
+
+fn default_loc(w: i32, h: i32) -> POINT {
+    unsafe {
+        let mut wa = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
+        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut wa as *mut RECT).cast(), 0);
+        let m = 24;
+        POINT { x: wa.right - w - m, y: wa.bottom - h - m }
+    }
+}
+
+impl Ui {
+    fn push_layered(&self, hwnd: HWND, canvas: &Canvas, p: POINT) {
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            let size = SIZE { cx: canvas.width, cy: canvas.height };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(hwnd, screen, &p, &size, canvas.dc, &src, 0, &blend, ULW_ALPHA);
+            ReleaseDC(std::ptr::null_mut(), screen);
+        }
+    }
+
+    fn render(&mut self) {
+        if !self.overlay_visible {
+            return;
+        }
+        let snap = self.sensors.lock().map(|g| g.clone()).unwrap_or_default();
+        let fg = foreground_exe();
+        let (fps_raw, fps_low) = {
+            let st = self.fps.lock().unwrap_or_else(|e| e.into_inner());
+            match st.choose(fg.as_deref()) {
+                Some(a) => (a.fps, Some(a.low)),
+                None => (0.0, None),
+            }
+        };
+        if fps_raw > 0.0 {
+            self.fps_smooth = if self.fps_smooth <= 0.0 { fps_raw } else { self.fps_smooth * 0.72 + fps_raw * 0.28 };
+        } else {
+            self.fps_smooth = 0.0;
+        }
+        self.fps_hist.push_back(fps_raw);
+        while self.fps_hist.len() > 48 {
+            self.fps_hist.pop_front();
+        }
+
+        let base = 17.0f32;
+        let pad = (base * 0.55).max(6.0);
+        let gap_col = base * 0.95;
+        let gap_v = base * 0.5;
+        let row_h = (base * 1.42).ceil();
+        let graph_h = (base * 2.4).ceil();
+        let min_graph_w = base * 7.0;
+        let big_size = base * 2.3;
+        let small_size = base * 0.62;
+        let fps_text = format!("{:.0}", self.fps_smooth.max(0.0));
+        let fr_label = "FRAMERATE";
+
+        let gpu_name = if self.info.gpu_name.is_empty() { "GPU".to_string() } else { self.info.gpu_name.clone() };
+        let cpu_name = if self.info.cpu_name.is_empty() { "CPU".to_string() } else { self.info.cpu_name.clone() };
+        let ram_name = if self.info.ram_model.is_empty() { "RAM".to_string() } else { self.info.ram_model.clone() };
+        let rows: [(String, String, String, String); 3] = [
+            (gpu_name, fmt_opt(snap.gpu_util, "%"), fmt_opt(snap.gpu_vram_used_mb, " MB"), fmt_temp(snap.gpu_temp)),
+            (cpu_name, fmt_opt(snap.cpu_util, "%"), fmt_clock(snap.cpu_clock), fmt_temp(snap.cpu_temp)),
+            (ram_name, String::new(), fmt_opt(Some(snap.ram_used_mb), " MB"), fmt_opt(snap.ram_pct, "%")),
+        ];
+
+        // Primeira passada: mede com um canvas de 1x1.
+        let mut name_w = 0.0f32;
+        let mut c1_w = 0.0f32;
+        let mut c2_w = 0.0f32;
+        let mut c3_w = 0.0f32;
+        let mut row_line_h = base * 1.3;
+        let mut big_h = big_size;
+        let mut w_lbl = 0.0f32;
+        let mut w_big = 0.0f32;
+        if let Some(probe) = Canvas::new(1, 1) {
+            row_line_h = probe.measure(base, "Hg").1;
+            big_h = probe.measure(big_size, &fps_text).1;
+            w_lbl = probe.measure(small_size, fr_label).0;
+            w_big = probe.measure(big_size, &fps_text).0;
+            for (n, a, b, c) in &rows {
+                name_w = name_w.max(probe.measure(base, n).0);
+                c1_w = c1_w.max(probe.measure(base, a).0);
+                c2_w = c2_w.max(probe.measure(base, b).0);
+                c3_w = c3_w.max(probe.measure(base, c).0);
+            }
+        }
+
+        let x_name = pad;
+        let col1_r = x_name + name_w + gap_col + c1_w;
+        let col2_r = col1_r + gap_col + c2_w;
+        let col3_r = col2_r + gap_col + c3_w;
+        let rows_w = col3_r + pad;
+        let rows_h = rows.len() as f32 * row_h;
+        let bottom_h = graph_h.max(big_h.ceil());
+        let min_w = pad + w_lbl + gap_col + min_graph_w + gap_col + w_big + pad;
+        let total_w = rows_w.max(min_w);
+        let total_h = pad + rows_h + gap_v + bottom_h + pad;
+        let w = total_w.ceil().max(1.0) as i32;
+        let h = total_h.ceil().max(1.0) as i32;
+
+        let btn = (base * 0.95).max(13.0);
+        self.close_rect = (w - btn as i32 - 2, 2, btn as i32, btn as i32);
+
+        let Some(canvas) = Canvas::new(w, h) else {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                pcpulse::log::error("overlay canvas", &format!("Canvas::new falhou stage={} w={} h={}", gdi::fail_stage(), w, h));
+            }
+            return;
+        };
+        if self.hover {
+            // Camada quase invisivel (alpha 1) para o mouse interagir em qualquer ponto.
+            canvas.fill_rect(0.0, 0.0, w as f32, h as f32, 0x0100_0000);
+        }
+
+        let mut y = pad;
+        for (name, c1, c2, c3) in &rows {
+            let ty = y + (row_h - row_line_h) / 2.0;
+            canvas.outlined_text(name, base, x_name, ty, WHITE);
+            let (mw, _) = canvas.measure(base, c1);
+            canvas.outlined_text(c1, base, col1_r - mw, ty, WHITE);
+            let (mw, _) = canvas.measure(base, c2);
+            canvas.outlined_text(c2, base, col2_r - mw, ty, WHITE);
+            let (mw, _) = canvas.measure(base, c3);
+            canvas.outlined_text(c3, base, col3_r - mw, ty, WHITE);
+            y += row_h;
+        }
+
+        let by = y + gap_v;
+        let big_w = canvas.measure(big_size, &fps_text).0;
+        let big_x = w as f32 - pad - big_w;
+        let big_y = by + (bottom_h - big_h) / 2.0;
+        canvas.outlined_text(&fps_text, big_size, big_x, big_y, FPS_RED);
+
+        let lbl_h = canvas.measure(small_size, fr_label).1;
+        let lbl_y = by + (bottom_h - lbl_h) / 2.0;
+        canvas.outlined_text(fr_label, small_size, pad, lbl_y, FPS_RED);
+
+        let gx = pad + w_lbl + gap_col;
+        let gr = big_x - gap_col;
+        if gr - gx > 8.0 && self.fps_hist.len() >= 2 {
+            let gw = gr - gx;
+            let gh = graph_h.min(bottom_h);
+            let gy = by + (bottom_h - gh) / 2.0;
+            let samples: Vec<f32> = self.fps_hist.iter().copied().collect();
+            let max_raw = samples.iter().cloned().fold(60.0f32, f32::max);
+            let max_v = ((max_raw / 30.0).ceil() * 30.0).max(60.0);
+            let n = samples.len();
+            let step_x = gw / (n - 1) as f32;
+            let mut pts: Vec<windows_sys::Win32::Graphics::GdiPlus::PointF> = Vec::with_capacity(n);
+            for (i, v) in samples.iter().enumerate() {
+                let vv = v.clamp(0.0, max_v);
+                pts.push(windows_sys::Win32::Graphics::GdiPlus::PointF {
+                    X: gx + i as f32 * step_x,
+                    Y: gy + gh - (vv / max_v) * gh,
+                });
+            }
+            let mut poly = pts.clone();
+            poly.push(windows_sys::Win32::Graphics::GdiPlus::PointF { X: gr, Y: gy + gh });
+            poly.push(windows_sys::Win32::Graphics::GdiPlus::PointF { X: gx, Y: gy + gh });
+            canvas.fill_polygon(&poly, GRAPH_FILL);
+            canvas.polyline(&pts, (base * 0.12).max(1.7), FPS_RED);
+            // 1% low discreto no canto do grafico, sem poluir.
+            let _ = fps_low;
+        }
+
+        if self.hover {
+            let (bx, byy, bw, _) = self.close_rect;
+            let d = bw as f32;
+            let fx = bx as f32 + d / 2.0;
+            let fy = byy as f32 + d / 2.0;
+            canvas.fill_circle(bx as f32, byy as f32, d, 0xAF121216);
+            canvas.circle_outline(bx as f32 + 1.0, byy as f32 + 1.0, d - 2.0, (d * 0.085).max(1.3), 0xDCFFFFFF);
+            let m = d * 0.30;
+            let lw = (d * 0.13).max(1.8);
+            canvas.line(fx - m, fy - m, fx + m, fy + m, lw, WHITE);
+            canvas.line(fx + m, fy - m, fx - m, fy + m, lw, WHITE);
+        }
+        canvas.flush();
+
+        let loc = match self.loc {
+            Some(p) => clamp_loc(p, w, h),
+            None => {
+                let p = if let (Some(x), Some(y)) = (self.cfg.x, self.cfg.y) { POINT { x, y } } else { default_loc(w, h) };
+                clamp_loc(p, w, h)
+            }
+        };
+        self.loc = Some(loc);
+        self.width = w;
+        self.height = h;
+        self.push_layered(self.hwnd_overlay, &canvas, loc);
+    }
+
+    fn hide_overlay(&mut self, save: bool) {
+        self.overlay_visible = false;
+        self.cfg.overlay_enabled = false;
+        self.hover = false;
+        self.interactive = false;
+        if save {
+            self.cfg.save();
+        }
+        unsafe {
+            ShowWindow(self.hwnd_overlay, SW_HIDE);
+        }
+        set_click_through(self.hwnd_overlay, true);
+        set_tray_tip(self.hwnd_tray, self.hicon, false);
+    }
+
+    fn show_overlay(&mut self) {
+        self.cfg.overlay_enabled = true;
+        self.cfg.save();
+        self.overlay_visible = true;
+        self.hover = false;
+        if self.cfg.locked {
+            set_click_through(self.hwnd_overlay, true);
+        }
+        unsafe {
+            ShowWindow(self.hwnd_overlay, SW_SHOWNA);
+        }
+        self.render();
+        set_tray_tip(self.hwnd_tray, self.hicon, true);
+    }
+
+    fn toggle_overlay(&mut self) {
+        if self.overlay_visible {
+            self.hide_overlay(true);
+        } else {
+            self.show_overlay();
+        }
+    }
+
+    fn check_hover(&mut self) {
+        if !self.overlay_visible {
+            return;
+        }
+        let Some(loc) = self.loc else { return };
+        let mut p = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut p) };
+        let inside = p.x >= loc.x && p.x < loc.x + self.width && p.y >= loc.y && p.y < loc.y + self.height;
+        let want_hover = inside && !self.cfg.locked;
+        if want_hover != self.hover && !self.dragging {
+            self.hover = want_hover;
+            self.interactive = want_hover;
+            if !self.cfg.locked {
+                set_click_through(self.hwnd_overlay, !want_hover);
+            }
+            self.render();
+        }
+        if self.cfg.locked {
+            if self.hover {
+                self.hover = false;
+                self.render();
+            }
+            return;
+        }
+        let down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+        if want_hover && down && !self.mouse_down {
+            self.mouse_down = true;
+            let (bx, by, bw, bh) = self.close_rect;
+            let on_close = p.x >= loc.x + bx && p.x < loc.x + bx + bw && p.y >= loc.y + by && p.y < loc.y + by + bh;
+            if on_close {
+                self.hide_overlay(true);
+                return;
+            }
+            self.dragging = true;
+            self.drag_start_cursor = p;
+            self.drag_start_loc = loc;
+        } else if self.dragging && down {
+            let nx = self.drag_start_loc.x + (p.x - self.drag_start_cursor.x);
+            let ny = self.drag_start_loc.y + (p.y - self.drag_start_cursor.y);
+            let np = clamp_loc(POINT { x: nx, y: ny }, self.width, self.height);
+            if self.loc.map(|l| l.x != np.x || l.y != np.y).unwrap_or(true) {
+                self.loc = Some(np);
+                unsafe {
+                    SetWindowPos(self.hwnd_overlay, HWND_TOPMOST, np.x, np.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+        }
+        if !down {
+            if self.dragging {
+                self.dragging = false;
+                if let Some(l) = self.loc {
+                    self.cfg.x = Some(l.x);
+                    self.cfg.y = Some(l.y);
+                    self.cfg.save();
+                }
+            }
+            self.mouse_down = false;
+        }
+    }
+
+    fn toggle_lock(&mut self) {
+        self.cfg.locked = !self.cfg.locked;
+        self.cfg.save();
+        if self.cfg.locked {
+            self.dragging = false;
+            self.mouse_down = false;
+            self.hover = false;
+            self.interactive = false;
+            set_click_through(self.hwnd_overlay, true);
+            self.render();
+        } else if self.overlay_visible {
+            set_click_through(self.hwnd_overlay, true);
+            self.render();
+        }
+    }
+}
+
+unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            let id = wparam;
+            let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
+            if id == TIMER_RENDER {
+                g.render();
+            } else if id == TIMER_HOVER {
+                g.check_hover();
+            }
+            0
+        }
+        WM_DESTROY => {
+            unsafe { KillTimer(hwnd, TIMER_RENDER) };
+            unsafe { KillTimer(hwnd, TIMER_HOVER) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+// ---------------------------------------------------------------- menu / tray window
+
+fn show_menu(hwnd: HWND) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let (visible, locked) = {
+            let g = ui().lock().unwrap_or_else(|e| e.into_inner());
+            (g.overlay_visible, g.cfg.locked)
+        };
+        let add = |id: u32, text: &str, checked: bool| {
+            let w = wide(text);
+            let flags = MF_STRING | if checked { MF_CHECKED } else { 0 };
+            AppendMenuW(menu, flags, id as usize, w.as_ptr());
+        };
+        add(MENU_OVERLAY, "Mostrar overlay", visible);
+        add(MENU_LOCK, "Travar posicao (clique sempre atravessa)", locked);
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        add(MENU_STARTUP, "Iniciar com o Windows", startup_enabled());
+        add(MENU_UPDATE, "Verificar atualizacao", false);
+        add(MENU_LOG, "Abrir pasta do log", false);
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        add(MENU_EXIT, "Sair", false);
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, std::ptr::null());
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        match cmd as u32 {
+            MENU_OVERLAY => {
+                let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
+                g.toggle_overlay();
+            }
+            MENU_LOCK => {
+                let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
+                g.toggle_lock();
+            }
+            MENU_STARTUP => {
+                let on = startup_enabled();
+                if !set_startup(!on) {
+                    pcpulse::log::error("startup", "falha ao alterar HKCU Run");
+                }
+            }
+            MENU_UPDATE => {
+                spawn_update_check(true);
+            }
+            MENU_LOG => {
+                let dir = pcpulse::win::data_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join("log.txt");
+                let target = if path.exists() { path } else { dir };
+                let w = wide(&target.to_string_lossy());
+                let verb = wide("open");
+                ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+            }
+            MENU_EXIT => {
+                unsafe {
+                    DestroyWindow(ui().lock().unwrap_or_else(|e| e.into_inner()).hwnd_overlay);
+                    DestroyWindow(hwnd);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_TRAY => {
+            let ev = (lparam as u32) & 0xFFFF;
+            if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                show_menu(hwnd);
+            } else if ev == WM_LBUTTONDBLCLK {
+                let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
+                g.toggle_overlay();
+            }
+            0
+        }
+        WM_TIMER => {
+            if wparam == TIMER_INIT_UPDATE {
+                unsafe { KillTimer(hwnd, TIMER_INIT_UPDATE) };
+                spawn_update_check(false);
+            }
+            0
+        }
+        WM_UPDATE_GO => {
+            let (version, hicon) = {
+                let g = ui().lock().unwrap_or_else(|e| e.into_inner());
+                (g.update_version.clone(), g.hicon)
+            };
+            tray_balloon(hwnd, hicon, "Atualizando o PCPulse FPS", &format!("Instalando a versao {} em segundo plano. O app reabre sozinho.", version));
+            let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
+            g.show_update_exit();
+            0
+        }
+        WM_UPDATE_NONE => {
+            let hicon = ui().lock().unwrap_or_else(|e| e.into_inner()).hicon;
+            tray_balloon(hwnd, hicon, APP_NAME, &format!("Voce esta na versao mais recente ({}).", update::CURRENT));
+            0
+        }
+        WM_UPDATE_FAIL => {
+            let hicon = ui().lock().unwrap_or_else(|e| e.into_inner()).hicon;
+            tray_balloon(hwnd, hicon, APP_NAME, "Nao foi possivel verificar ou baixar a atualizacao agora. Tente de novo mais tarde.");
+            0
+        }
+        WM_DESTROY => {
+            unsafe {
+                let hicon = ui().lock().unwrap_or_else(|e| e.into_inner()).hicon;
+                let mut nid = make_nid(hwnd, hicon);
+                nid.uFlags = 0;
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                PostQuitMessage(0);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+impl Ui {
+    fn show_update_exit(&mut self) {
+        unsafe {
+            let mut nid = make_nid(self.hwnd_tray, self.hicon);
+            nid.uFlags = 0;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+            DestroyWindow(self.hwnd_overlay);
+            DestroyWindow(self.hwnd_tray);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- atualizacao
+
+fn request_service_update() -> bool {
+    let name = wide(r"\\.\pipe\pcpulsefps_ctrl");
+    unsafe {
+        let h = windows_sys::Win32::Storage::FileSystem::CreateFileW(
+            name.as_ptr(),
+            0x4000_0000, // GENERIC_WRITE
+            0,
+            std::ptr::null(),
+            windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let msg = b"UPDATE\n";
+        let mut written = 0u32;
+        let ok = windows_sys::Win32::Storage::FileSystem::WriteFile(h, msg.as_ptr(), msg.len() as u32, &mut written, std::ptr::null_mut());
+        CloseHandle(h);
+        ok != 0 && written as usize == msg.len()
+    }
+}
+
+fn prepare_update(rel: &update::Release) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = update::update_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let helper = dir.join("PCPulseHelper.exe");
+    std::fs::copy(&exe, &helper).map_err(|e| format!("copiar helper: {e}"))?;
+    std::process::Command::new(&helper)
+        .arg("--relaunch")
+        .arg(&rel.version)
+        .arg(&exe)
+        .spawn()
+        .map_err(|e| format!("iniciar helper: {e}"))?;
+    if !request_service_update() {
+        return Err("servico PCPulseFpsSvc nao respondeu".into());
+    }
+    Ok(())
+}
+
+fn spawn_update_check(manual: bool) {
+    let _ = std::thread::Builder::new().name("pcpulse-update-check".into()).spawn(move || update_check_thread(manual));
+}
+
+fn update_check_thread(manual: bool) {
+    let hwnd = ui().lock().unwrap_or_else(|e| e.into_inner()).hwnd_tray;
+    if std::env::var_os("PCPULSE_NO_UPDATE").is_some() {
+        if manual {
+            unsafe { PostMessageW(hwnd, WM_UPDATE_NONE, 0, 0) };
+        }
+        return;
+    }
+    match update::check_latest() {
+        Ok(Some(rel)) => match prepare_update(&rel) {
+            Ok(()) => {
+                {
+                    let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
+                    g.update_version = rel.version.clone();
+                }
+                unsafe { PostMessageW(hwnd, WM_UPDATE_GO, 0, 0) };
+            }
+            Err(e) => {
+                pcpulse::log::error("atualizacao", &e);
+                if manual {
+                    unsafe { PostMessageW(hwnd, WM_UPDATE_FAIL, 0, 0) };
+                }
+            }
+        },
+        Ok(None) => {
+            if manual {
+                unsafe { PostMessageW(hwnd, WM_UPDATE_NONE, 0, 0) };
+            }
+        }
+        Err(e) => {
+            pcpulse::log::error("atualizacao", &e);
+            if manual {
+                unsafe { PostMessageW(hwnd, WM_UPDATE_FAIL, 0, 0) };
+            }
+        }
+    }
+}
+
+fn run_relaunch_helper(version: &str, exe_path: &str) {
+    let ok = update::wait_flag(version, Duration::from_secs(300));
+    let _ = ok;
+    std::thread::sleep(Duration::from_millis(900));
+    let _ = std::process::Command::new(exe_path).arg("--updated").spawn();
+}
+
+fn cleanup_temp_update() {
+    let dir = update::update_dir();
+    let _ = std::fs::remove_file(dir.join("PCPulseHelper.exe"));
+    let _ = std::fs::remove_dir(dir);
+}
+
+// ---------------------------------------------------------------- main
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|a| a.eq_ignore_ascii_case("--relaunch")).unwrap_or(false) {
+        let version = args.get(1).cloned().unwrap_or_default();
+        let path = args.get(2).cloned().unwrap_or_else(|| pcpulse::win::exe_dir().join("PCPulse.exe").to_string_lossy().into_owned());
+        run_relaunch_helper(&version, &path);
+        return;
+    }
+    cleanup_temp_update();
+
+    // Instancia unica.
+    let mutex_name = wide("Local\\PCPulseFps.Rust.SingleInstance");
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr()) };
+    if mutex.is_null() || unsafe { GetLastError() } == 183 {
+        if !mutex.is_null() {
+            unsafe { CloseHandle(mutex) };
+        }
+        return;
+    }
+
+    unsafe {
+        SetProcessDPIAware();
+    }
+    if !gdi::init() {
+        pcpulse::log::error("gdi+", "falha ao iniciar GDI+");
+        return;
+    }
+
+    let info = hardware::detect_info();
+    let sensors = hardware::start_collector();
+    let fps = fps_client::start_client();
+    let cfg = Config::load();
+
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        // Icone da bandeja: app.ico ao lado do exe; fallback icone padrao.
+        let ico_path = pcpulse::win::exe_dir().join("app.ico");
+        let cx = GetSystemMetrics(SM_CXSMICON);
+        let cy = GetSystemMetrics(SM_CYSMICON);
+        let ico_w = wide(&ico_path.to_string_lossy());
+        let mut hicon = LoadImageW(hinst, ico_w.as_ptr(), IMAGE_ICON, cx, cy, LR_LOADFROMFILE) as HICON;
+        if hicon.is_null() {
+            hicon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        }
+
+        // Janela oculta da bandeja.
+        let tray_cls = wide(TRAY_CLASS);
+        let wc_tray = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(tray_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: hicon,
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: tray_cls.as_ptr(),
+            hIconSm: hicon,
+        };
+        RegisterClassExW(&wc_tray);
+        let tray_name = wide(APP_NAME);
+        let hwnd_tray = CreateWindowExW(0, tray_cls.as_ptr(), tray_name.as_ptr(), WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
+
+        // Overlay em camada.
+        let ov_cls = wide(OVERLAY_CLASS);
+        let wc_ov = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(overlay_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: hicon,
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: ov_cls.as_ptr(),
+            hIconSm: hicon,
+        };
+        RegisterClassExW(&wc_ov);
+        let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        let hwnd_overlay = CreateWindowExW(
+            ex,
+            ov_cls.as_ptr(),
+            tray_name.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+
+        let state = Ui {
+            cfg,
+            hwnd_tray,
+            hwnd_overlay,
+            hicon,
+            sensors,
+            info,
+            fps,
+            fps_smooth: 0.0,
+            fps_hist: VecDeque::new(),
+            overlay_visible: false,
+            hover: false,
+            interactive: false,
+            mouse_down: false,
+            dragging: false,
+            drag_start_cursor: POINT { x: 0, y: 0 },
+            drag_start_loc: POINT { x: 0, y: 0 },
+            loc: None,
+            width: 0,
+            height: 0,
+            close_rect: (0, 0, 0, 0),
+            update_version: String::new(),
+        };
+        let _ = UI.set(Mutex::new(state));
+        let start_visible = ui().lock().unwrap().cfg.overlay_enabled;
+        let needs_balloon = ui().lock().unwrap().cfg.first_run;
+        {
+            let mut g = ui().lock().unwrap();
+            if start_visible {
+                g.show_overlay();
+            } else {
+                set_tray_tip(hwnd_tray, hicon, false);
+            }
+            g.cfg.first_run = false;
+            g.cfg.save();
+        }
+        let mut nid = make_nid(hwnd_tray, hicon);
+        copy_wide(&mut nid.szTip, if start_visible { "PCPulse FPS - overlay ativo" } else { "PCPulse FPS - overlay oculto" });
+        Shell_NotifyIconW(NIM_ADD, &nid);
+        set_tray_tip(hwnd_tray, hicon, start_visible);
+        SetTimer(hwnd_overlay, TIMER_RENDER, 100, None);
+        SetTimer(hwnd_overlay, TIMER_HOVER, 50, None);
+        if needs_balloon {
+            tray_balloon(hwnd_tray, hicon, "PCPulse FPS esta rodando", "O overlay fica por cima dos jogos. Botao direito no icone abre as opcoes.");
+        }
+        // Checagem automatica de atualizacao alguns segundos apos abrir (e a cada 6 h).
+        SetTimer(hwnd_tray, TIMER_INIT_UPDATE, 8000, None);
+        let mut repeat = SetTimer(hwnd_tray, 4, 6 * 60 * 60 * 1000, None);
+        let _ = &mut repeat;
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = CloseHandle(mutex);
+    }
+}

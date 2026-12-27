@@ -1,0 +1,43 @@
+# PCPulse FPS
+
+Monitor de PC estilo MSI Afterburner em **Rust**: temperatura e uso de
+CPU/GPU, clock, fan, potência, RAM e **FPS em tempo real** com overlay
+sempre visível por cima dos jogos.
+
+## Arquitetura
+
+- **`PCPulse.exe`** — app de bandeja + overlay transparente (Win32/GDI+,
+  sem admin). Menu do ícone: mostrar/ocultar overlay, bloquear posição,
+  iniciar com Windows, verificar atualização, log, sair.
+- **`PCPulseSvc.exe`** — serviço do Windows (SYSTEM, auto-start) que roda
+  o **PresentMon** (ETW) e serve os dados por named pipe. Instalado pelo
+  setup via `--install`; removido no uninstall via `--uninstall`.
+- **`PresentMon.exe`** — captura FPS por ETW sem injetar nada no jogo:
+  seguro com Vanguard/anticheat.
+- **Sensores** — PDH (contadores de performance do Windows) + SMBIOS +
+  NVML quando houver NVIDIA: tudo leitura passiva, sem driver extra.
+
+## Recursos
+
+- Overlay click-through (clique atravessa), 5 posições, arrastar com
+  botão direito, métricas configuráveis, tamanho/fonte/cor.
+- FPS por processo ("auto" pega o app com mais frames) + gráfico de
+  histórico e 1% low.
+- Update automático via releases do GitHub: baixa, valida SHA-256,
+  avisa o serviço pra liberar os arquivos e reinstala — sem "Depois".
+- Log de erros em `%LOCALAPPDATA%\PCPulse\log.txt`, só exceções reais.
+- Single instance, ícone próprio, inicialização com Windows opcional.
+
+## Build
+
+```powershell
+# precisa de Rust gnu + dlltool do MSYS2 no PATH
+$env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+cargo build --release
+
+# instalador (compila + Inno Setup)
+powershell -ExecutionPolicy Bypass -File Installer\build-installer.ps1
+```
+
+Instalador: `Installer/Output/PCPulse-Setup-X.Y.Z.exe` (Inno Setup,
+Pede admin só pra registrar o serviço).

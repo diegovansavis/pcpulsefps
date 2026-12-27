@@ -1,0 +1,5 @@
+target/
+Installer/publish/
+Installer/Output/
+*.log
+PCPulse-Setup-*.exe
