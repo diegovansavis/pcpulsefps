@@ -379,14 +379,9 @@ fn service_update() {
     }
     match pcpulse::update::check_latest() {
         Ok(Some(rel)) => {
-            let dir = pcpulse::win::machine_data_dir().join("update");
-            let dest = dir.join(&rel.asset_name);
-            if let Err(e) = pcpulse::update::download_verified(&rel, &dest) {
-                pcpulse::log::error_machine("svc update download", e);
-                return;
-            }
-            if let Err(e) = pcpulse::update::run_installer(&dest) {
-                pcpulse::log::error_machine("svc update run", e);
+            let app_dir = pcpulse::win::exe_dir();
+            if let Err(e) = pcpulse::update::apply_delta_update(&rel, &app_dir) {
+                pcpulse::log::error_machine("svc update delta", e);
             }
         }
         Ok(None) => {}

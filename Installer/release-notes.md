@@ -1,0 +1,2 @@
+- Instalador pequeno compilado uma vez só que baixa a versão mais nova do GitHub com conferência de tamanho e SHA-256.
+- Atualização automática delta: a partir desta versão, o serviço baixa somente os arquivos novos ou alterados (PCPulse.exe, PCPulseSvc.exe ou PresentMon.exe) e reinicia na versão nova preservando todas as configurações.

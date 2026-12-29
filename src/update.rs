@@ -1,15 +1,30 @@
-//! Atualizacao automatica silenciosa via releases do GitHub (WinHTTP + SHA-256).
+//! Atualizacao automatica delta silenciosa via releases do GitHub (WinHTTP + tamanho + SHA-256).
 
 use std::ffi::c_void;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use windows_sys::Win32::Networking::WinHttp::*;
 
 pub const REPO: &str = "diegovansavis/pcpulsefps";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const API_URL: &str = "https://api.github.com/repos/diegovansavis/pcpulsefps/releases/latest";
+
+#[derive(Debug, Clone)]
+pub struct ManifestFile {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Manifest {
+    pub version: String,
+    pub exe: String,
+    pub files: Vec<ManifestFile>,
+}
 
 struct Handle(*mut c_void);
 impl Drop for Handle {
@@ -43,6 +58,8 @@ fn get_bytes(url: &str, headers: Option<&str>, max_len: usize) -> Result<Vec<u8>
         if session.0.is_null() {
             return Err(format!("WinHttpOpen: {}", crate::win::last_error()));
         }
+        let mut redir: u32 = 2;
+        let _ = WinHttpSetOption(session.0, WINHTTP_OPTION_REDIRECT_POLICY, (&mut redir as *mut u32).cast(), 4);
         for (opt, ms) in [(WINHTTP_OPTION_CONNECT_TIMEOUT, 8000u32), (WINHTTP_OPTION_RECEIVE_TIMEOUT, 15000)] {
             let _ = WinHttpSetOption(session.0, opt, (&ms as *const u32).cast(), 4);
         }
@@ -113,9 +130,7 @@ fn get_bytes(url: &str, headers: Option<&str>, max_len: usize) -> Result<Vec<u8>
 #[derive(Clone, Debug)]
 pub struct Release {
     pub version: String,
-    pub asset_name: String,
-    pub asset_url: String,
-    pub digest_hex: Option<String>,
+    pub manifest: Manifest,
     pub notes: String,
 }
 
@@ -142,27 +157,11 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     false
 }
 
-fn extract_sha256(notes: &str) -> Option<String> {
-    for tag in ["SHA256:", "sha256:", "Sha256:"] {
-        if let Some(i) = notes.find(tag) {
-            let hex: String = notes[i + tag.len()..]
-                .chars()
-                .skip_while(|c| c.is_whitespace())
-                .take_while(|c| c.is_ascii_hexdigit())
-                .collect();
-            if hex.len() == 64 {
-                return Some(hex.to_ascii_lowercase());
-            }
-        }
-    }
-    None
-}
-
-/// Consulta a ultima release; devolve Some apenas se for mais nova que a atual.
+/// Consulta a ultima release e baixa `manifest.json` se for mais nova que a atual.
 pub fn check_latest() -> Result<Option<Release>, String> {
     let raw = match get_bytes(API_URL, Some("User-Agent: PCPulseFPS\r\nAccept: application/vnd.github+json\r\n"), 1024 * 1024) {
         Ok(r) => r,
-        Err(e) if e == "HTTP 404" => return Ok(None), // repo sem release ainda — não é erro
+        Err(e) if e == "HTTP 404" => return Ok(None),
         Err(e) => return Err(e),
     };
     let json: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| format!("JSON release invalido: {e}"))?;
@@ -172,37 +171,45 @@ pub fn check_latest() -> Result<Option<Release>, String> {
     if version.is_empty() || !is_newer(&version, CURRENT) {
         return Ok(None);
     }
-    let asset_name = format!("PCPulse-Setup-{version}.exe");
     let assets = json["assets"].as_array().cloned().unwrap_or_default();
-    let asset = assets
-        .iter()
-        .find(|a| a["name"].as_str().map(|n| n.eq_ignore_ascii_case(&asset_name)).unwrap_or(false))
-        .or_else(|| assets.iter().find(|a| a["name"].as_str().map(|n| n.starts_with("PCPulse-Setup-") && n.ends_with(".exe")).unwrap_or(false)));
-    let Some(asset) = asset else {
+    let Some(manifest_asset) = assets.iter().find(|a| {
+        a["name"].as_str().map(|n| n.eq_ignore_ascii_case("manifest.json")).unwrap_or(false)
+    }) else {
         return Ok(None);
     };
-    let name = asset["name"].as_str().unwrap_or(&asset_name).to_string();
-    let url = asset["browser_download_url"].as_str().unwrap_or("").to_string();
-    if url.is_empty() {
+    let manifest_url = manifest_asset["browser_download_url"].as_str().unwrap_or("");
+    if manifest_url.is_empty() {
         return Ok(None);
     }
-    let mut digest_hex = None;
-    if let Some(d) = asset["digest"].as_str() {
-        if let Some(hex) = d.strip_prefix("sha256:") {
-            if hex.len() == 64 {
-                digest_hex = Some(hex.to_ascii_lowercase());
+    let manifest_raw = get_bytes(manifest_url, Some("User-Agent: PCPulseFPS\r\n"), 512 * 1024)?;
+    let mv: serde_json::Value = serde_json::from_slice(&manifest_raw).map_err(|e| format!("manifest.json invalido: {e}"))?;
+    let mut files = Vec::new();
+    if let Some(arr) = mv["files"].as_array() {
+        for item in arr {
+            let name = item["name"].as_str().unwrap_or("").to_string();
+            let size = item["size"].as_u64().unwrap_or(0);
+            let sha256 = item["sha256"].as_str().unwrap_or("").to_string();
+            let url = item["url"].as_str().unwrap_or("").to_string();
+            if !name.is_empty() && size > 0 && !sha256.is_empty() && !url.is_empty() {
+                files.push(ManifestFile { name, size, sha256, url });
             }
         }
     }
-    if digest_hex.is_none() {
-        digest_hex = extract_sha256(&notes);
+    if files.is_empty() {
+        return Ok(None);
     }
-    Ok(Some(Release { version, asset_name: name, asset_url: url, digest_hex, notes }))
+    let manifest = Manifest {
+        version: mv["version"].as_str().unwrap_or(&version).to_string(),
+        exe: mv["exe"].as_str().unwrap_or("PCPulse.exe").to_string(),
+        files,
+    };
+    Ok(Some(Release { version, manifest, notes }))
 }
 
-pub fn sha256_file(path: &Path) -> Result<String, String> {
+pub fn sha256_file_and_size(path: &Path) -> Result<(u64, String), String> {
     use sha2::{Digest, Sha256};
     let mut f = File::open(path).map_err(|e| format!("abrir {}: {e}", path.display()))?;
+    let size = f.metadata().map_err(|e| e.to_string())?.len();
     let mut h = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
@@ -212,23 +219,22 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
         }
         h.update(&buf[..n]);
     }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((size, hex))
 }
 
-/// Baixa o instalador da release e confere o SHA-256 publicado no GitHub.
-pub fn download_verified(rel: &Release, dest: &Path) -> Result<(), String> {
-    let want = rel.digest_hex.as_deref().ok_or("release sem SHA256 para conferir")?;
+fn download_verified_file(url: &str, dest: &Path, expected_size: u64, expected_sha256: &str) -> Result<(), String> {
     if let Some(dir) = dest.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let tmp = dest.with_extension("part");
     unsafe {
-        let (host, path) = parse_https(&rel.asset_url)?;
+        let (host, path) = parse_https(url)?;
         let session = Handle(WinHttpOpen(wide("PCPulseFPS").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0));
         if session.0.is_null() {
             return Err("WinHttpOpen falhou".into());
         }
-        let mut redir: u32 = 2; // sempre seguir redirecionamentos https
+        let mut redir: u32 = 2;
         let _ = WinHttpSetOption(session.0, WINHTTP_OPTION_REDIRECT_POLICY, (&mut redir as *mut u32).cast(), 4);
         let _ = WinHttpSetOption(session.0, WINHTTP_OPTION_CONNECT_TIMEOUT, (&8000u32 as *const u32).cast(), 4);
         let _ = WinHttpSetOption(session.0, WINHTTP_OPTION_RECEIVE_TIMEOUT, (&30000u32 as *const u32).cast(), 4);
@@ -267,12 +273,12 @@ pub fn download_verified(rel: &Release, dest: &Path) -> Result<(), String> {
         if status != 200 {
             return Err(format!("download HTTP {status}"));
         }
-        let mut f = File::create(&tmp).map_err(|e| format!("criar instalador: {e}"))?;
+        let mut f = File::create(&tmp).map_err(|e| format!("criar arquivo: {e}"))?;
         let mut buf = [0u8; 65536];
         loop {
             let mut n = 0u32;
             if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n) == 0 {
-                let _ = std::fs::remove_file(&tmp);
+                let _ = fs::remove_file(&tmp);
                 return Err("leitura do download falhou".into());
             }
             if n == 0 {
@@ -283,50 +289,95 @@ pub fn download_verified(rel: &Release, dest: &Path) -> Result<(), String> {
         let _ = f.flush();
         drop(f);
     }
-    let got = sha256_file(&tmp)?;
-    if !got.eq_ignore_ascii_case(want) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("SHA-256 do instalador nao confere".into());
+    let (actual_size, got) = sha256_file_and_size(&tmp)?;
+    if actual_size != expected_size || !got.eq_ignore_ascii_case(expected_sha256) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("tamanho/SHA-256 nao confere ({actual_size}/{expected_size})"));
     }
     if dest.exists() {
-        let _ = std::fs::remove_file(dest);
+        let _ = fs::remove_file(dest);
     }
-    std::fs::rename(&tmp, dest).map_err(|e| format!("mover instalador: {e}"))?;
+    fs::rename(&tmp, dest).map_err(|e| format!("mover arquivo: {e}"))?;
     Ok(())
 }
 
-/// Executa o instalador em modo silencioso (sem UAC quando chamado pelo servico).
-pub fn run_installer(path: &Path) -> Result<(), String> {
-    let args = format!("\"{}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS", path.display());
-    let exe = wide(&path.to_string_lossy());
-    let mut cmd = crate::win::wide_no_nul(&args);
-    let mut pi: windows_sys::Win32::System::Threading::PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    let si: windows_sys::Win32::System::Threading::STARTUPINFOW = unsafe { std::mem::zeroed() };
-    let ok = unsafe {
-        windows_sys::Win32::System::Threading::CreateProcessW(
-            exe.as_ptr(),
-            cmd.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            0x08000000, // CREATE_NO_WINDOW
-            std::ptr::null(),
-            std::ptr::null(),
-            &si,
-            &mut pi,
-        )
-    };
-    if ok == 0 {
-        return Err(format!("iniciar instalador: {}", crate::win::last_error()));
+/// Baixa somente os arquivos alterados/novos da release para staging e aplica via
+/// script oculto (parando o serviço, trocando apenas os arquivos alterados, gravando
+/// updated.flag e reiniciando o serviço).
+pub fn apply_delta_update(rel: &Release, app_dir: &Path) -> Result<(), String> {
+    let staging = crate::win::machine_data_dir().join("update_staging");
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+
+    let mut changed = Vec::new();
+    for f in &rel.manifest.files {
+        let local_path = app_dir.join(&f.name);
+        let same = match sha256_file_and_size(&local_path) {
+            Ok((sz, h)) => sz == f.size && h.eq_ignore_ascii_case(&f.sha256),
+            Err(_) => false,
+        };
+        if same {
+            continue;
+        }
+        let staged = staging.join(&f.name);
+        if let Err(e) = download_verified_file(&f.url, &staged, f.size, &f.sha256) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+        changed.push(f.name.clone());
     }
-    unsafe {
-        windows_sys::Win32::Foundation::CloseHandle(pi.hThread);
-        windows_sys::Win32::Foundation::CloseHandle(pi.hProcess);
+
+    let flag_path = crate::win::machine_data_dir().join("updated.flag");
+    if changed.is_empty() {
+        let _ = fs::write(&flag_path, &rel.version);
+        let _ = fs::remove_dir_all(&staging);
+        return Ok(());
     }
+
+    let script_path = crate::win::machine_data_dir().join("apply_update.ps1");
+    let mut lines = Vec::new();
+    lines.push("Stop-Service -Name 'PCPulseFpsSvc' -Force -ErrorAction SilentlyContinue".to_string());
+    lines.push("Stop-Process -Name 'PCPulse' -Force -ErrorAction SilentlyContinue".to_string());
+    lines.push("Stop-Process -Name 'PCPulseSvc' -Force -ErrorAction SilentlyContinue".to_string());
+    lines.push("Stop-Process -Name 'PresentMon' -Force -ErrorAction SilentlyContinue".to_string());
+    lines.push("Start-Sleep -Milliseconds 1200".to_string());
+    for name in &changed {
+        let src = staging.join(name);
+        let dst = app_dir.join(name);
+        lines.push(format!(
+            "Copy-Item -LiteralPath '{}' -Destination '{}' -Force",
+            src.to_string_lossy().replace('\'', "''"),
+            dst.to_string_lossy().replace('\'', "''")
+        ));
+    }
+    lines.push(format!(
+        "Set-Content -LiteralPath '{}' -Value '{}' -NoNewline -Encoding UTF8",
+        flag_path.to_string_lossy().replace('\'', "''"),
+        rel.version.replace('\'', "''")
+    ));
+    lines.push(format!(
+        "Remove-Item -LiteralPath '{}' -Recurse -Force -ErrorAction SilentlyContinue",
+        staging.to_string_lossy().replace('\'', "''")
+    ));
+    lines.push("Start-Service -Name 'PCPulseFpsSvc' -ErrorAction SilentlyContinue".to_string());
+
+    fs::write(&script_path, lines.join("\r\n")).map_err(|e| e.to_string())?;
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            &script_path.to_string_lossy(),
+        ])
+        .spawn()
+        .map_err(|e| format!("iniciar script de atualizacao: {e}"))?;
     Ok(())
 }
 
-pub fn update_dir() -> std::path::PathBuf {
+pub fn update_dir() -> PathBuf {
     std::env::temp_dir().join("PCPulseUpdate")
 }
 
@@ -334,7 +385,7 @@ pub fn wait_flag(version: &str, timeout: Duration) -> bool {
     let flag = crate::win::machine_data_dir().join("updated.flag");
     let start = std::time::Instant::now();
     while start.elapsed() < timeout {
-        if let Ok(text) = std::fs::read_to_string(&flag) {
+        if let Ok(text) = fs::read_to_string(&flag) {
             if text.trim().trim_start_matches('v') == version {
                 return true;
             }

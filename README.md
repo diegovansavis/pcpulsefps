@@ -23,8 +23,11 @@ sempre visível por cima dos jogos.
   botão direito, métricas configuráveis, tamanho/fonte/cor.
 - FPS por processo ("auto" pega o app com mais frames) + gráfico de
   histórico e 1% low.
-- Update automático via releases do GitHub: baixa, valida SHA-256,
-  avisa o serviço pra liberar os arquivos e reinstala — sem "Depois".
+- Update automático delta via releases do GitHub: baixa apenas os
+  arquivos novos ou alterados, valida tamanho e SHA-256, atualiza sem
+  "Depois" e reinicia o serviço preservando as configurações.
+- Instalador pequeno (compilado uma vez só): baixa os arquivos mais
+  novos do GitHub na hora da instalação.
 - Log de erros em `%LOCALAPPDATA%\PCPulse\log.txt`, só exceções reais.
 - Single instance, ícone próprio, inicialização com Windows opcional.
 

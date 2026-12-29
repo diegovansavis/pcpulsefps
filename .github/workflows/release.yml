@@ -1,0 +1,130 @@
+name: Publicar release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ler versao do Cargo.toml
+        id: ver
+        shell: pwsh
+        run: |
+          $toml = Get-Content Cargo.toml -Raw
+          if ($toml -match '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { $ver = $Matches[1] } else { throw "Versao nao encontrada no Cargo.toml" }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Versao: $ver"
+
+      - name: Verificar se a release ja existe
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "v${{ steps.ver.outputs.version }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release v${{ steps.ver.outputs.version }} ja existe; nada a fazer."
+            "exists=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+          }
+          exit 0
+
+      - name: Instalar Rust (target GNU)
+        if: steps.check.outputs.exists == 'false'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Instalar MSYS2 (gcc/windres para o target GNU)
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          choco install msys2 -y --no-progress
+          $bash = 'C:\tools\msys64\usr\bin\bash.exe'
+          if (-not (Test-Path $bash)) { $bash = 'C:\msys64\usr\bin\bash.exe' }
+          & $bash -lc "pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc"
+          if ($LASTEXITCODE -ne 0) { throw "pacman falhou ($LASTEXITCODE)" }
+
+      - name: Compilar release
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $msys = 'C:\tools\msys64\ucrt64\bin'
+          if (-not (Test-Path $msys)) { $msys = 'C:\msys64\ucrt64\bin' }
+          $env:PATH = "$msys;$env:PATH"
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo build falhou ($LASTEXITCODE)" }
+
+      - name: Preparar arquivos e manifest.json
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          New-Item -ItemType Directory -Force 'Installer\publish' | Out-Null
+          Copy-Item 'target\release\PCPulse.exe' 'Installer\publish\PCPulse.exe' -Force
+          Copy-Item 'target\release\PCPulseSvc.exe' 'Installer\publish\PCPulseSvc.exe' -Force
+          Copy-Item 'tools\PresentMon.exe' 'Installer\publish\PresentMon.exe' -Force
+
+          $baseUrl = "https://github.com/diegovansavis/pcpulsefps/releases/download/v$ver"
+          $files = @()
+          foreach ($name in @('PCPulse.exe', 'PCPulseSvc.exe', 'PresentMon.exe')) {
+            $p = "Installer\publish\$name"
+            $sz = (Get-Item $p).Length
+            $hash = (Get-FileHash $p -Algorithm SHA256).Hash.ToLower()
+            $files += [ordered]@{ name = $name; size = $sz; sha256 = $hash; url = "$baseUrl/$name" }
+          }
+          $manifest = [ordered]@{ version = $ver; exe = 'PCPulse.exe'; files = $files }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content 'Installer\publish\manifest.json' -Encoding UTF8
+
+      - name: Gerar instalador pequeno (Inno Setup)
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          & $iscc "/DMyAppVersion=$ver" Installer\PCPulse.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC falhou ($LASTEXITCODE)" }
+          $setupVer = "Installer\Output\PCPulse-Setup-$ver.exe"
+          if (-not (Test-Path $setupVer)) { throw "Instalador nao gerado: $setupVer" }
+          Copy-Item $setupVer "Installer\Output\PCPulse-Setup.exe" -Force
+
+      - name: Criar release no GitHub
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $notes = 'Installer/release-notes.md'
+          if (-not (Test-Path $notes)) {
+            "PCPulse FPS $ver" | Set-Content $notes -Encoding UTF8
+          }
+          gh release create "v$ver" `
+            "Installer\Output\PCPulse-Setup.exe" `
+            "Installer\Output\PCPulse-Setup-$ver.exe" `
+            "Installer\publish\PCPulse.exe" `
+            "Installer\publish\PCPulseSvc.exe" `
+            "Installer\publish\PresentMon.exe" `
+            "Installer\publish\manifest.json" `
+            --title "PCPulse FPS $ver" --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { throw "gh release create falhou ($LASTEXITCODE)" }
