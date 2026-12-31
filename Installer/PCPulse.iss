@@ -1,6 +1,6 @@
 #define MyAppName "PCPulse FPS"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.2.0"
+  #define MyAppVersion "2.3.0"
 #endif
 #define MyAppPublisher "PCPulse"
 #define MyAppExeName "PCPulse.exe"
@@ -49,15 +49,38 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 Type: filesandordirs; Name: "{app}"
 
 [Run]
-Filename: "{app}\PCPulseSvc.exe"; Parameters: "--install"; Flags: runhidden waituntilterminated
-Filename: "{app}\{#MyAppExeName}"; Description: "Abrir o {#MyAppName} agora"; Flags: shellexec nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Abrir o {#MyAppName} agora"; Flags: shellexec nowait postinstall skipifsilent; Check: AppExeExists
 
 [UninstallRun]
-Filename: "{app}\PCPulseSvc.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "SvcUninstall"
+Filename: "{app}\PCPulseSvc.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "SvcUninstall"; Check: SvcExeExists
 
 [Code]
 var
   StagingDir: String;
+
+function AppExeExists: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\{#MyAppExeName}'));
+end;
+
+function SvcExeExists: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\PCPulseSvc.exe'));
+end;
+
+procedure CopyRequiredFile(const FileName: String);
+var
+  Src, Dst: String;
+begin
+  Src := StagingDir + '\' + FileName;
+  Dst := ExpandConstant('{app}\') + FileName;
+  if not FileExists(Src) then
+    RaiseException('Arquivo baixado não encontrado: ' + FileName + '. Verifique a internet e tente instalar de novo.');
+  if not FileCopy(Src, Dst, False) then
+    RaiseException('Não foi possível copiar ' + FileName + ' para a pasta do programa. Feche o PCPulse FPS e tente instalar de novo.');
+  if not FileExists(Dst) then
+    RaiseException('Arquivo não ficou na pasta do programa: ' + FileName + '. Tente instalar de novo.');
+end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
@@ -65,7 +88,7 @@ var
   ResultCode: Integer;
 begin
   Result := '';
-  StagingDir := ExpandConstant('{tmp}\pcp_stage');
+  StagingDir := ExpandConstant('{commonappdata}\PCPulseFPS\stage');
   ForceDirectories(StagingDir);
   ScriptPath := ExpandConstant('{tmp}\pcp_fetch.ps1');
 
@@ -77,6 +100,7 @@ begin
     '$mAsset = $rel.assets | Where-Object { $_.name -eq "manifest.json" } | Select-Object -First 1' + #13#10 +
     'if (-not $mAsset) { throw "manifest_missing" }' + #13#10 +
     '$manifest = Invoke-RestMethod -Uri $mAsset.browser_download_url -Headers $hdr -TimeoutSec 15' + #13#10 +
+    'foreach ($req in @("PCPulse.exe", "PCPulseSvc.exe", "PresentMon.exe")) { if (-not ($manifest.files | Where-Object { $_.name -eq $req })) { throw "manifest_missing_file" } }' + #13#10 +
     '$stage = "' + StagingDir + '"' + #13#10 +
     'foreach ($f in $manifest.files) {' + #13#10 +
     '  $dst = Join-Path $stage $f.name' + #13#10 +
@@ -98,7 +122,6 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
-  PsCopy: String;
 begin
   if CurStep = ssInstall then
   begin
@@ -109,8 +132,12 @@ begin
   else if CurStep = ssPostInstall then
   begin
     ForceDirectories(ExpandConstant('{app}'));
-    PsCopy := '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Copy-Item -Path ''' + StagingDir + '\*'' -Destination ''' + ExpandConstant('{app}') + ''' -Recurse -Force; Remove-Item -Path ''' + StagingDir + ''' -Recurse -Force -ErrorAction SilentlyContinue"';
-    Exec('powershell.exe', PsCopy, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    CopyRequiredFile('PCPulse.exe');
+    CopyRequiredFile('PCPulseSvc.exe');
+    CopyRequiredFile('PresentMon.exe');
+    if not Exec(ExpandConstant('{app}\PCPulseSvc.exe'), '--install', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      RaiseException('Não foi possível instalar o serviço do PCPulse FPS. Tente instalar de novo como administrador.');
+    DelTree(StagingDir, True, True, True);
     if WizardSilent() then
     begin
       Exec(ExpandConstant('{app}\{#MyAppExeName}'), '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);

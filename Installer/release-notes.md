@@ -1,3 +1,4 @@
-1. Ícone oficial corrigido em todos os lugares: bandeja, atalho da área de trabalho, Menu Iniciar, instalador e desinstalador agora usam o ícone do PCPulse FPS, sem cair no ícone genérico do Windows.
-2. O ícone passou a ir embutido no próprio programa e em vários tamanhos, então não depende mais de arquivo solto ao lado do executável e fica nítido do tamanho pequeno da bandeja até o tamanho grande do instalador.
-3. Instalador pequeno e atualização automática continuam iguais: baixa só os arquivos novos ou alterados, confere tamanho e SHA-256, atualiza sozinho sem botão Depois e preserva as configurações.
+1. Instalador corrigido: os arquivos do programa, do serviço PCPulseSvc e do PresentMon agora são copiados e conferidos um por um antes de instalar o serviço, sem o erro de arquivo não encontrado na pasta do programa.
+2. Se algum arquivo baixar incompleto, o instalador avisa a causa verdadeira em vez de concluir pela metade.
+3. Ícone oficial mantido em bandeja, atalho, Menu Iniciar, instalador e desinstalador, em vários tamanhos e embutido no próprio programa.
+4. Instalador pequeno e atualização automática continuam iguais: baixa só os arquivos novos ou alterados, confere tamanho e SHA-256, atualiza sozinho sem botão Depois e preserva as configurações.
