@@ -2,6 +2,7 @@ fn main() {
     if std::env::var("CARGO_CFG_WINDOWS").is_err() {
         return;
     }
+    println!("cargo:rerun-if-changed=Assets/app.ico");
     let mut res = winresource::WindowsResource::new();
     res.set_icon("Assets/app.ico")
         .set("ProductName", "PCPulse FPS")

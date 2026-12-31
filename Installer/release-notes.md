@@ -1,2 +1,3 @@
-- Instalador pequeno compilado uma vez só que baixa a versão mais nova do GitHub com conferência de tamanho e SHA-256.
-- Atualização automática delta: a partir desta versão, o serviço baixa somente os arquivos novos ou alterados (PCPulse.exe, PCPulseSvc.exe ou PresentMon.exe) e reinicia na versão nova preservando todas as configurações.
+1. Ícone oficial corrigido em todos os lugares: bandeja, atalho da área de trabalho, Menu Iniciar, instalador e desinstalador agora usam o ícone do PCPulse FPS, sem cair no ícone genérico do Windows.
+2. O ícone passou a ir embutido no próprio programa e em vários tamanhos, então não depende mais de arquivo solto ao lado do executável e fica nítido do tamanho pequeno da bandeja até o tamanho grande do instalador.
+3. Instalador pequeno e atualização automática continuam iguais: baixa só os arquivos novos ou alterados, confere tamanho e SHA-256, atualiza sozinho sem botão Depois e preserva as configurações.

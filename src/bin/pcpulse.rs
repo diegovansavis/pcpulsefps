@@ -832,13 +832,26 @@ fn main() {
 
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
-        // Icone da bandeja: app.ico ao lado do exe; fallback icone padrao.
-        let ico_path = pcpulse::win::exe_dir().join("app.ico");
-        let cx = GetSystemMetrics(SM_CXSMICON);
-        let cy = GetSystemMetrics(SM_CYSMICON);
-        let ico_w = wide(&ico_path.to_string_lossy());
-        let mut hicon = LoadImageW(hinst, ico_w.as_ptr(), IMAGE_ICON, cx, cy, LR_LOADFROMFILE) as HICON;
+        // Icone oficial embutido no proprio executavel (build.rs/Assets/app.ico).
+        // Nao depende de app.ico solto ao lado do exe, que o instalador pequeno
+        // nao entrega; sem isso a bandeja caia no icone generico do Windows.
+        let exe_path = std::env::current_exe().unwrap_or_else(|_| pcpulse::win::exe_dir().join("PCPulse.exe"));
+        let exe_w = wide(&exe_path.to_string_lossy());
+        let mut hicon_large: HICON = std::ptr::null_mut();
+        let mut hicon_small: HICON = std::ptr::null_mut();
+        let extracted = ExtractIconExW(exe_w.as_ptr(), 0, &mut hicon_large, &mut hicon_small, 1);
+        let mut hicon = if extracted > 0 && !hicon_small.is_null() {
+            hicon_small
+        } else if extracted > 0 && !hicon_large.is_null() {
+            hicon_large
+        } else {
+            std::ptr::null_mut()
+        };
+        if !hicon_large.is_null() && hicon_large != hicon {
+            DestroyIcon(hicon_large);
+        }
         if hicon.is_null() {
+            pcpulse::log::error("icone", "falha ao carregar o icone embutido do executavel");
             hicon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
         }
 
