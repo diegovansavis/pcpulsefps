@@ -183,6 +183,16 @@ fn foreground_exe() -> Option<String> {
     }
 }
 
+fn display_refresh_hz() -> f32 {
+    unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        if dc.is_null() { return 60.0; }
+        let hz = GetDeviceCaps(dc, VREFRESH);
+        ReleaseDC(std::ptr::null_mut(), dc);
+        if hz > 1 && hz < 1000 { hz as f32 } else { 60.0 }
+    }
+}
+
 fn fmt_temp(v: Option<f32>) -> String {
     match v {
         Some(t) if t > 0.0 => format!("{:.0}°C", t),
@@ -264,17 +274,18 @@ impl Ui {
         let (fps_raw, fps_low) = {
             let st = self.fps.lock().unwrap_or_else(|e| e.into_inner());
             match st.choose(fg.as_deref()) {
-                Some(a) => (a.fps, Some(a.low)),
-                None => (0.0, None),
+                Some(a) if a.fps >= 10.0 => (a.fps, Some(a.low)),
+                // Desktop/navegador parado: taxa da tela, sem oscilar 0..poucos.
+                _ => (display_refresh_hz(), None),
             }
         };
         if fps_raw > 0.0 {
-            self.fps_smooth = if self.fps_smooth <= 0.0 { fps_raw } else { self.fps_smooth * 0.72 + fps_raw * 0.28 };
+            self.fps_smooth = if self.fps_smooth <= 0.0 { fps_raw } else { self.fps_smooth * 0.55 + fps_raw * 0.45 };
         } else {
             self.fps_smooth = 0.0;
         }
         self.fps_hist.push_back(fps_raw);
-        while self.fps_hist.len() > 48 {
+        while self.fps_hist.len() > 32 {
             self.fps_hist.pop_front();
         }
 
@@ -948,8 +959,8 @@ fn main() {
         copy_wide(&mut nid.szTip, if start_visible { "PCPulse FPS - overlay ativo" } else { "PCPulse FPS - overlay oculto" });
         Shell_NotifyIconW(NIM_ADD, &nid);
         set_tray_tip(hwnd_tray, hicon, start_visible);
-        SetTimer(hwnd_overlay, TIMER_RENDER, 100, None);
-        SetTimer(hwnd_overlay, TIMER_HOVER, 50, None);
+        SetTimer(hwnd_overlay, TIMER_RENDER, 250, None);
+        SetTimer(hwnd_overlay, TIMER_HOVER, 100, None);
         if needs_balloon {
             tray_balloon(hwnd_tray, hicon, "PCPulse FPS esta rodando", "O overlay fica por cima dos jogos. Botao direito no icone abre as opcoes.");
         }

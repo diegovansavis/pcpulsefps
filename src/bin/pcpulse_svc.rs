@@ -523,7 +523,7 @@ fn run_pipe_worker() {
 
             let mut last_sent = String::new();
             while !STOP.load(Ordering::SeqCst) && !session_stop.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(250));
                 let line = {
                     let mut g = match stats.lock() {
                         Ok(g) => g,
@@ -693,6 +693,7 @@ fn run_presentmon_once(
                 Ok(0) => break,
                 Ok(n) => {
                     pending.extend_from_slice(&chunk[..n]);
+                    let mut batch: Vec<(String, f32)> = Vec::new();
                     while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
                         let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
                         let line = String::from_utf8_lossy(&line_bytes);
@@ -705,10 +706,13 @@ fn run_presentmon_once(
                             continue;
                         }
                         let cols = header.unwrap_or_default();
-                        if let Some((app, ms)) = cols.parse_row(line) {
-                            if let Ok(mut g) = stats.lock() {
-                                g.push(app, ms);
-                            }
+                        if let Some(row) = cols.parse_row(line) {
+                            batch.push(row);
+                        }
+                    }
+                    if !batch.is_empty() {
+                        if let Ok(mut g) = stats.lock() {
+                            for (app, ms) in batch { g.push(app, ms); }
                         }
                     }
                     if pending.len() > 1_000_000 {

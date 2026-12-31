@@ -35,12 +35,10 @@ impl FpsState {
         } else {
             return None;
         }
-        if let Some(fg) = foreground_exe {
-            if let Some(a) = self.apps.iter().find(|a| a.name.eq_ignore_ascii_case(fg)) {
-                return Some(a);
-            }
-        }
-        self.apps.first()
+        // So o app em primeiro plano: fora de jogo nao pegar app aleatorio
+        // da lista (navegador/desktop oscilando). Quem chama usa a taxa da tela.
+        let fg = foreground_exe?;
+        self.apps.iter().find(|a| a.name.eq_ignore_ascii_case(fg))
     }
 }
 
