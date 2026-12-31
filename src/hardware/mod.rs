@@ -288,8 +288,8 @@ pub fn detect_info() -> Info {
     let mut info = Info::default();
     info.cpu_name = cpu_name();
     let smbios_ram = smbios::ram_info();
-    info.ram_model = smbios_ram.short();
     info.ram_total_mb = ram_total_mb();
+    info.ram_model = smbios_ram.short_with_fallback(info.ram_total_mb);
     if let Some(g) = gpu_from_registry() {
         info.gpu_name = g.name;
         info.gpu_vendor = g.vendor;

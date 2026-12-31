@@ -436,6 +436,21 @@ impl Ui {
         self.width = w;
         self.height = h;
         self.push_layered(self.hwnd_overlay, &canvas, loc);
+        // Jogo em tela cheia (janela sem borda / fullscreen otimizado do
+        // Windows) entra por cima de janela topmost criada antes dele.
+        // Reafirmar o topo a cada desenho (250 ms, leve) traz o overlay de
+        // volta para frente sem injetar nada no jogo nem burlar anticheat.
+        unsafe {
+            SetWindowPos(
+                self.hwnd_overlay,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
     }
 
     fn hide_overlay(&mut self, save: bool) {

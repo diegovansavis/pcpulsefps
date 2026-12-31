@@ -1,57 +1,76 @@
-//! Le a tabela SMBIOS (RSMB) para descobrir modelo, geracao e velocidade da RAM
+//! Le a tabela SMBIOS (RSMB) para descobrir capacidade, geracao e velocidade da RAM
 //! sem WMI e sem administrador.
 
 use windows_sys::Win32::System::SystemInformation::GetSystemFirmwareTable;
 
 #[derive(Clone, Debug, Default)]
 pub struct RamInfo {
-    pub model: String,
+    pub total_mb: u64,
     pub speed_mhz: u32,
     pub generation: String,
     pub modules: u32,
 }
 
+fn capacity_label(total_mb: u64) -> Option<String> {
+    if total_mb == 0 {
+        return None;
+    }
+    if total_mb < 1024 {
+        return Some(format!("{}MB", total_mb));
+    }
+    let gb = total_mb as f64 / 1024.0;
+    if (gb - gb.round()).abs() < 0.01 {
+        Some(format!("{}GB", gb.round() as u64))
+    } else {
+        let text = format!("{:.1}", gb);
+        Some(format!("{}GB", text.trim_end_matches(".0")))
+    }
+}
+
 impl RamInfo {
-    /// Texto curto para o overlay, ex.: "CT8G48C40S5.M4A1 DDR5-4800".
-    pub fn short(&self) -> String {
-        let mut s = String::new();
-        if !self.model.is_empty() {
-            s.push_str(&self.model);
-        }
-        if !self.generation.is_empty() || self.speed_mhz > 0 {
-            if !s.is_empty() {
-                s.push(' ');
-            }
-            let kind = if !self.generation.is_empty() {
-                self.generation.clone()
-            } else {
-                "DDR".to_string()
-            };
-            if self.speed_mhz > 0 {
-                s.push_str(&format!("{}-{}", kind, self.speed_mhz));
-            } else {
-                s.push_str(&kind);
-            }
-        }
-        if s.is_empty() {
-            "Memoria RAM".to_string()
+    /// Texto curto para o overlay, ex.: "RAM 8GB DDR5 4800".
+    /// Nunca mostra codigo/modelo do pente. `fallback_mb` e o total fisico
+    /// do Windows, usado so se o SMBIOS nao informar a capacidade instalada;
+    /// ele vem um pouco menor por reserva do sistema, entao arredonda para
+    /// cima ao GB inteiro (7,7 GB instalados viram 8GB).
+    pub fn short_with_fallback(&self, fallback_mb: f32) -> String {
+        let total_mb = if self.total_mb > 0 {
+            self.total_mb
+        } else if fallback_mb > 0.0 {
+            ((fallback_mb / 1024.0).ceil() as u64) * 1024
         } else {
-            s
+            0
+        };
+        let mut parts: Vec<String> = vec!["RAM".to_string()];
+        if let Some(cap) = capacity_label(total_mb) {
+            parts.push(cap);
         }
+        if !self.generation.is_empty() {
+            parts.push(self.generation.clone());
+        }
+        if self.speed_mhz > 0 {
+            parts.push(self.speed_mhz.to_string());
+        }
+        parts.join(" ")
     }
 }
 
 fn ddr_name(code: u8) -> &'static str {
+    // Codigos SMBIOS tipo 17 (Memory Type), conferidos na tabela oficial:
+    // DDR=0x12, DDR2=0x13, DDR2 FB-DIMM=0x14, DDR3=0x18, DDR4=0x1A,
+    // LPDDR=0x1B..0x1F, DDR5=0x22, LPDDR5=0x23.
     match code {
-        0x14 => "DDR",
-        0x15 => "DDR2",
+        0x12 => "DDR",
+        0x13 | 0x14 => "DDR2",
         0x18 => "DDR3",
         0x1A => "DDR4",
+        0x1B => "LPDDR",
+        0x1C => "LPDDR2",
+        0x1D => "LPDDR3",
         0x1E => "LPDDR4",
         0x1F => "LPDDR4X",
         0x22 => "DDR5",
         0x23 => "LPDDR5",
-        0x24 => "LPDDR5X",
         _ => "",
     }
 }
@@ -67,7 +86,6 @@ pub fn ram_info() -> RamInfo {
     let table_len = u32::from_le_bytes([table[4], table[5], table[6], table[7]]) as usize;
     let data = &table[8..table.len().min(8 + table_len)];
     let mut off = 0usize;
-    let mut seen: Vec<String> = Vec::new();
     while off + 4 <= data.len() {
         let stype = data[off];
         let slen = data[off + 1] as usize;
@@ -81,26 +99,33 @@ pub fn ram_info() -> RamInfo {
         }
         let strings_end = (p + 2).min(data.len());
         let raw = &data[off..off + slen];
-        let strings = &data[off + slen..strings_end];
 
         if stype == 17 && slen >= 0x15 {
+            // SMBIOS tipo 17, campo Size (0x0C): 0 = desconhecido/sem pente,
+            // 0x7FFF = usar Extended Size (0x1C, em MB), bit 15 ligado =
+            // valor em KB, senao valor em MB.
             let size = u16::from_le_bytes([raw[0x0C], raw[0x0D]]);
-            let size_mb = if size == 0xFFFF || size == 0 {
+            let size_mb = if size == 0x7FFF {
                 if slen >= 0x20 {
                     let ext = u32::from_le_bytes([raw[0x1C], raw[0x1D], raw[0x1E], raw[0x1F]]);
-                    if ext == 0 { 0 } else { (ext & 0x7FFF_FFFF) as u64 }
+                    (ext & 0x7FFF_FFFF) as u64
                 } else {
                     0
                 }
+            } else if size == 0 {
+                0
+            } else if size & 0x8000 != 0 {
+                ((size & 0x7FFF) as u64) / 1024
             } else {
                 size as u64
             };
             if size_mb > 0 {
                 info.modules += 1;
+                info.total_mb += size_mb;
                 let mut speed = u16::from_le_bytes([raw[0x15], raw[0x16]]) as u32;
                 if slen >= 0x22 {
                     let cfg = u16::from_le_bytes([raw[0x20], raw[0x21]]) as u32;
-                    if cfg > 0 {
+                    if cfg > 0 && cfg < 20000 {
                         speed = cfg;
                     }
                 }
@@ -111,20 +136,6 @@ pub fn ram_info() -> RamInfo {
                 if !mem_type.is_empty() && info.generation.is_empty() {
                     info.generation = mem_type.to_string();
                 }
-                let part_idx = if slen > 0x1A { raw[0x1A] } else { 0 };
-                let man_idx = if slen > 0x17 { raw[0x17] } else { 0 };
-                let part = get_string(strings, part_idx);
-                let man = get_string(strings, man_idx);
-                let model = if plausible(&part) {
-                    part
-                } else if plausible(&man) {
-                    man
-                } else {
-                    String::new()
-                };
-                if !model.is_empty() && !seen.contains(&model) {
-                    seen.push(model);
-                }
             }
         }
         off = strings_end;
@@ -132,48 +143,7 @@ pub fn ram_info() -> RamInfo {
             break;
         }
     }
-    info.model = seen.join(" + ");
     info
-}
-
-fn plausible(s: &str) -> bool {
-    let t = s.trim();
-    if t.is_empty() {
-        return false;
-    }
-    let low = t.to_ascii_lowercase();
-    !(low.contains("not specified")
-        || low.contains("unknown")
-        || low.contains("no dimm")
-        || low.contains("empty")
-        || low.contains("to be filled")
-        || low.contains("undefined")
-        || low.contains("manufacturer")
-        || low.contains("part number")
-        || low == "none")
-}
-
-fn get_string(strings: &[u8], index: u8) -> String {
-    if index == 0 {
-        return String::new();
-    }
-    let mut cur = 0u8;
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i <= strings.len() {
-        if i == strings.len() || strings[i] == 0 {
-            cur += 1;
-            if cur == index {
-                return String::from_utf8_lossy(&strings[start..i]).trim().to_string();
-            }
-            start = i + 1;
-            if i == strings.len() {
-                break;
-            }
-        }
-        i += 1;
-    }
-    String::new()
 }
 
 fn firmware_table() -> Option<Vec<u8>> {
@@ -190,4 +160,36 @@ fn firmware_table() -> Option<Vec<u8>> {
     }
     buf.truncate(got as usize);
     Some(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ram_curta_sem_codigo() {
+        let info = RamInfo { total_mb: 8192, speed_mhz: 4800, generation: "DDR5".into(), modules: 1 };
+        assert_eq!(info.short_with_fallback(0.0), "RAM 8GB DDR5 4800");
+    }
+
+    #[test]
+    fn ram_dois_pentes_soma() {
+        let info = RamInfo { total_mb: 16384, speed_mhz: 3200, generation: "DDR4".into(), modules: 2 };
+        assert_eq!(info.short_with_fallback(0.0), "RAM 16GB DDR4 3200");
+    }
+
+    #[test]
+    fn ram_fallback_windows_arredonda() {
+        let info = RamInfo { total_mb: 0, speed_mhz: 4800, generation: "DDR5".into(), modules: 0 };
+        assert_eq!(info.short_with_fallback(7880.0), "RAM 8GB DDR5 4800");
+    }
+
+    #[test]
+    fn ram_geracoes() {
+        assert_eq!(ddr_name(0x12), "DDR");
+        assert_eq!(ddr_name(0x13), "DDR2");
+        assert_eq!(ddr_name(0x18), "DDR3");
+        assert_eq!(ddr_name(0x1A), "DDR4");
+        assert_eq!(ddr_name(0x22), "DDR5");
+    }
 }
