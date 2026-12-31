@@ -2,13 +2,15 @@
 
 Monitor de PC estilo MSI Afterburner em **Rust**: temperatura e uso de
 CPU/GPU, clock, fan, potência, RAM e **FPS em tempo real** com overlay
-sempre visível por cima dos jogos.
+visível por cima dos jogos em janela, Sem borda e fullscreen
+otimizado do Windows, sem injetar nada no jogo.
 
 ## Arquitetura
 
 - **`PCPulse.exe`** — app de bandeja + overlay transparente (Win32/GDI+,
   sem admin). Menu do ícone: mostrar/ocultar overlay, bloquear posição,
-  iniciar com Windows, verificar atualização, log, sair.
+  iniciar com Windows, orientação Sem borda para overlay no jogo,
+  verificar atualização, log, sair.
 - **`PCPulseSvc.exe`** — serviço do Windows (SYSTEM, auto-start) que roda
   o **PresentMon** (ETW) e serve os dados por named pipe. Instalado pelo
   setup via `--install`; removido no uninstall via `--uninstall`.
@@ -21,6 +23,9 @@ sempre visível por cima dos jogos.
 
 - Overlay click-through (clique atravessa), 5 posições, arrastar com
   botão direito, métricas configuráveis, tamanho/fonte/cor.
+- Tela cheia exclusiva esconde qualquer janela topmost comum; desenhar
+  dentro dela exigiria hook/injeção. O PCPulse detecta esse modo pelo
+  Windows e avisa na bandeja para usar Sem borda, sem burlar anticheat.
 - FPS por processo ("auto" pega o app com mais frames) + gráfico de
   histórico e 1% low.
 - Update automático delta via releases do GitHub: baixa apenas os

@@ -1,4 +1,4 @@
-1. Chegou atualização do PCPulse: o programa reconhece sozinho ao abrir e já aberto, avisa na bandeja do relógio e, ao clicar no aviso ou em Atualizar agora no menu da bandeja, baixa só os arquivos novos, instala e reabre sozinho, sem baixar instalador toda vez e sem botão Depois.
-2. Troca de arquivos corrigida: a atualização não fica mais parada no meio; um atualizador separado espera o serviço parar, troca cada arquivo conferindo tamanho e SHA-256 e, se algo falhar, volta para os arquivos antigos e avisa na bandeja.
-3. Overlay dentro do jogo e RAM abreviada mantidos: monitor por cima sem injetar nada no jogo e linha curta reconhecida sozinha, por exemplo RAM 8GB DDR5 4800.
-4. FPS real do programa ou jogo em primeiro plano, número suavizado, programa leve para computador de 8 GB, ícone oficial, instalador pequeno só para a primeira instalação e log só de erros.
+1. Overlay dentro do jogo sem injecao: o PCPulse continua reafirmando o topo de forma leve e agora reconhece quando o Windows esta em tela cheia exclusiva, modo em que nenhuma janela comum aparece por cima sem hook/injecao no jogo.
+2. Aviso certo na hora certa: se o overlay sumir na partida por tela cheia exclusiva, ao voltar para o cliente o PCPulse avisa uma vez na bandeja para usar Esc > Video > Modo de janela > Sem borda, sem piscar a tela no meio do jogo e sem burlar o Vanguard.
+3. Menu da bandeja ganhou Overlay no jogo: usar Sem borda, com a orientacao curta sempre a mao. No modo Sem borda, janela e fullscreen otimizado do Windows, o monitor fica por cima normalmente.
+4. RAM abreviada, FPS real do programa em primeiro plano, leveza para computador de 8 GB, atualizacao automatica pela bandeja sem botao Depois, instalador pequeno e log so de erros mantidos.

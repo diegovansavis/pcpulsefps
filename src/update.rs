@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn versao_maior_ou_igual_nao_atualiza() {
-        assert!(is_newer("2.6.0", "2.5.0"));
+        assert!(is_newer("2.7.0", "2.6.0"));
         assert!(!is_newer("2.5.0", "2.5.0"));
         assert!(!is_newer("2.4.0", "2.5.0"));
     }

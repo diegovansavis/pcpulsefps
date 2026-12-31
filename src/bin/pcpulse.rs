@@ -41,6 +41,7 @@ const MENU_UPDATE: u32 = 104;
 const MENU_LOG: u32 = 105;
 const MENU_EXIT: u32 = 106;
 const MENU_UPDATE_NOW: u32 = 107;
+const MENU_BORDERLESS_HINT: u32 = 108;
 
 struct Ui {
     cfg: Config,
@@ -68,6 +69,8 @@ struct Ui {
     update_checking: bool,
     update_installing: bool,
     last_update_balloon: Option<Instant>,
+    fullscreen_hint_pending: bool,
+    fullscreen_hint_shown: bool,
 }
 
 unsafe impl Send for Ui {}
@@ -210,6 +213,22 @@ fn display_refresh_hz() -> f32 {
     }
 }
 
+fn exclusive_fullscreen_active() -> bool {
+    // Sinal oficial do Windows para jogo D3D em tela cheia exclusiva.
+    // Nesse modo o DWM sai da composicao e nenhuma janela topmost comum
+    // aparece por cima; desenhar dentro do jogo exigiria injecao/hook,
+    // justamente o caminho que nao usamos com Vanguard/anticheat.
+    unsafe {
+        let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
+        SHQueryUserNotificationState(&mut state) >= 0
+            && state == QUNS_RUNNING_D3D_FULL_SCREEN
+    }
+}
+
+fn borderless_hint_text() -> &'static str {
+    "Na partida: Esc > Video > Modo de janela > Sem borda. Tela cheia exclusiva esconde overlay sem injecao; no Sem borda o PCPulse fica por cima sem tocar no jogo."
+}
+
 fn fmt_temp(v: Option<f32>) -> String {
     match v {
         Some(t) if t > 0.0 => format!("{:.0}°C", t),
@@ -285,6 +304,20 @@ impl Ui {
     fn render(&mut self) {
         if !self.overlay_visible {
             return;
+        }
+        if exclusive_fullscreen_active() {
+            // Nao mostrar balao agora: notificacao pode forcar o Windows a
+            // sair do fullscreen exclusivo e piscar a tela no meio da partida.
+            self.fullscreen_hint_pending = true;
+        } else if self.fullscreen_hint_pending && !self.fullscreen_hint_shown {
+            self.fullscreen_hint_pending = false;
+            self.fullscreen_hint_shown = true;
+            tray_balloon(
+                self.hwnd_tray,
+                self.hicon,
+                "Overlay sumiu na partida?",
+                borderless_hint_text(),
+            );
         }
         let snap = self.sensors.lock().map(|g| g.clone()).unwrap_or_default();
         let fg = foreground_exe();
@@ -458,6 +491,11 @@ impl Ui {
         // Reafirmar o topo a cada desenho (250 ms, leve) traz o overlay de
         // volta para frente sem injetar nada no jogo nem burlar anticheat.
         unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd_overlay, GWL_EXSTYLE);
+            let topmost = WS_EX_TOPMOST as isize;
+            if ex & topmost == 0 {
+                SetWindowLongPtrW(self.hwnd_overlay, GWL_EXSTYLE, ex | topmost);
+            }
             SetWindowPos(
                 self.hwnd_overlay,
                 HWND_TOPMOST,
@@ -629,6 +667,7 @@ fn show_menu(hwnd: HWND) {
         }
         add(MENU_OVERLAY, "Mostrar overlay", visible);
         add(MENU_LOCK, "Travar posicao (clique sempre atravessa)", locked);
+        add(MENU_BORDERLESS_HINT, "Overlay no jogo: usar Sem borda", false);
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         add(MENU_STARTUP, "Iniciar com o Windows", startup_enabled());
         add(MENU_UPDATE, "Verificar atualizacao", false);
@@ -649,6 +688,13 @@ fn show_menu(hwnd: HWND) {
             MENU_LOCK => {
                 let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
                 g.toggle_lock();
+            }
+            MENU_BORDERLESS_HINT => {
+                let (hwnd_tray, hicon) = {
+                    let g = ui().lock().unwrap_or_else(|e| e.into_inner());
+                    (g.hwnd_tray, g.hicon)
+                };
+                tray_balloon(hwnd_tray, hicon, "Overlay dentro do jogo", borderless_hint_text());
             }
             MENU_STARTUP => {
                 let on = startup_enabled();
@@ -1048,6 +1094,8 @@ fn main() {
             update_checking: false,
             update_installing: false,
             last_update_balloon: None,
+            fullscreen_hint_pending: false,
+            fullscreen_hint_shown: false,
         };
         let _ = UI.set(Mutex::new(state));
         let start_visible = ui().lock().unwrap().cfg.overlay_enabled;
@@ -1073,7 +1121,7 @@ fn main() {
         } else if args.iter().any(|a| a == "--update-failed") {
             tray_balloon(hwnd_tray, hicon, "Atualização do PCPulse não concluiu", "O programa antigo continua funcionando. Botão direito no ícone > Atualizar agora para tentar de novo.");
         } else if needs_balloon {
-            tray_balloon(hwnd_tray, hicon, "PCPulse FPS esta rodando", "O overlay fica por cima dos jogos. Botao direito no icone abre as opcoes.");
+            tray_balloon(hwnd_tray, hicon, "PCPulse FPS esta rodando", "Overlay por cima em janela e Sem borda. Tela cheia exclusiva esconde overlay sem injecao. Botao direito no icone abre as opcoes.");
         }
         // Reconhece atualizacao sozinho ao abrir e com o programa ja aberto.
         // Havendo versao nova, avisa na bandeja e espera o clique em atualizar.
