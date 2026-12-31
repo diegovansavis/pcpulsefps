@@ -187,7 +187,7 @@ fn display_refresh_hz() -> f32 {
     unsafe {
         let dc = GetDC(std::ptr::null_mut());
         if dc.is_null() { return 60.0; }
-        let hz = GetDeviceCaps(dc, VREFRESH);
+        let hz = GetDeviceCaps(dc, 116);
         ReleaseDC(std::ptr::null_mut(), dc);
         if hz > 1 && hz < 1000 { hz as f32 } else { 60.0 }
     }
