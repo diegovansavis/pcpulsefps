@@ -9,7 +9,8 @@ use windows_sys::Win32::Networking::WinHttp::*;
 
 pub const REPO: &str = "diegovansavis/pcpulsefps";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const API_URL: &str = "https://api.github.com/repos/diegovansavis/pcpulsefps/releases/latest";
+const MANIFEST_URL: &str = "https://github.com/diegovansavis/pcpulsefps/releases/latest/download/manifest.json";
+pub const REQUIRED_FILES: [&str; 3] = ["PCPulse.exe", "PCPulseSvc.exe", "PresentMon.exe"];
 
 #[derive(Debug, Clone)]
 pub struct ManifestFile {
@@ -157,32 +158,13 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     false
 }
 
-/// Consulta a ultima release e baixa `manifest.json` se for mais nova que a atual.
-pub fn check_latest() -> Result<Option<Release>, String> {
-    let raw = match get_bytes(API_URL, Some("User-Agent: PCPulseFPS\r\nAccept: application/vnd.github+json\r\n"), 1024 * 1024) {
-        Ok(r) => r,
-        Err(e) if e == "HTTP 404" => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let json: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| format!("JSON release invalido: {e}"))?;
-    let tag = json["tag_name"].as_str().unwrap_or("").to_string();
-    let notes = json["body"].as_str().unwrap_or("").to_string();
-    let version = parse_version(&tag).iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".");
+fn parse_manifest(raw: &[u8]) -> Result<Option<Release>, String> {
+    let mv: serde_json::Value = serde_json::from_slice(raw).map_err(|e| format!("manifest.json invalido: {e}"))?;
+    let version_raw = mv["version"].as_str().unwrap_or("");
+    let version = parse_version(version_raw).iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".");
     if version.is_empty() || !is_newer(&version, CURRENT) {
         return Ok(None);
     }
-    let assets = json["assets"].as_array().cloned().unwrap_or_default();
-    let Some(manifest_asset) = assets.iter().find(|a| {
-        a["name"].as_str().map(|n| n.eq_ignore_ascii_case("manifest.json")).unwrap_or(false)
-    }) else {
-        return Ok(None);
-    };
-    let manifest_url = manifest_asset["browser_download_url"].as_str().unwrap_or("");
-    if manifest_url.is_empty() {
-        return Ok(None);
-    }
-    let manifest_raw = get_bytes(manifest_url, Some("User-Agent: PCPulseFPS\r\n"), 512 * 1024)?;
-    let mv: serde_json::Value = serde_json::from_slice(&manifest_raw).map_err(|e| format!("manifest.json invalido: {e}"))?;
     let mut files = Vec::new();
     if let Some(arr) = mv["files"].as_array() {
         for item in arr {
@@ -190,20 +172,37 @@ pub fn check_latest() -> Result<Option<Release>, String> {
             let size = item["size"].as_u64().unwrap_or(0);
             let sha256 = item["sha256"].as_str().unwrap_or("").to_string();
             let url = item["url"].as_str().unwrap_or("").to_string();
-            if !name.is_empty() && size > 0 && !sha256.is_empty() && !url.is_empty() {
+            if REQUIRED_FILES.iter().any(|r| r.eq_ignore_ascii_case(&name))
+                && size > 0
+                && sha256.len() == 64
+                && sha256.chars().all(|c| c.is_ascii_hexdigit())
+                && url.starts_with("https://github.com/diegovansavis/pcpulsefps/releases/download/")
+            {
                 files.push(ManifestFile { name, size, sha256, url });
             }
         }
     }
-    if files.is_empty() {
-        return Ok(None);
+    for req in REQUIRED_FILES {
+        if !files.iter().any(|f| f.name.eq_ignore_ascii_case(req)) {
+            return Err(format!("manifest.json sem {req}"));
+        }
     }
-    let manifest = Manifest {
-        version: mv["version"].as_str().unwrap_or(&version).to_string(),
-        exe: mv["exe"].as_str().unwrap_or("PCPulse.exe").to_string(),
-        files,
+    if files.len() != REQUIRED_FILES.len() {
+        return Err("manifest.json com arquivo repetido ou inesperado".into());
+    }
+    let manifest = Manifest { version: version.clone(), exe: "PCPulse.exe".into(), files };
+    Ok(Some(Release { version, manifest, notes: String::new() }))
+}
+
+/// Consulta o manifesto direto da release mais nova, sem API do GitHub.
+/// A API tem limite de requisicoes e ja mascarou atualizacao como falha.
+pub fn check_latest() -> Result<Option<Release>, String> {
+    let raw = match get_bytes(MANIFEST_URL, Some("User-Agent: PCPulseFPS\r\n"), 512 * 1024) {
+        Ok(r) => r,
+        Err(e) if e == "HTTP 404" => return Ok(None),
+        Err(e) => return Err(e),
     };
-    Ok(Some(Release { version, manifest, notes }))
+    parse_manifest(&raw)
 }
 
 pub fn sha256_file_and_size(path: &Path) -> Result<(u64, String), String> {
@@ -301,79 +300,186 @@ fn download_verified_file(url: &str, dest: &Path, expected_size: u64, expected_s
     Ok(())
 }
 
-/// Baixa somente os arquivos alterados/novos da release para staging e aplica via
-/// script oculto (parando o serviço, trocando apenas os arquivos alterados, gravando
-/// updated.flag e reiniciando o serviço).
-pub fn apply_delta_update(rel: &Release, app_dir: &Path) -> Result<(), String> {
+#[derive(Debug, Clone)]
+pub struct StagedUpdate {
+    pub version: String,
+    pub staging: PathBuf,
+    pub changed: Vec<String>,
+    pub updater: PathBuf,
+}
+
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+pub fn flag_path() -> PathBuf {
+    crate::win::machine_data_dir().join("updated.flag")
+}
+
+pub fn failed_flag_path() -> PathBuf {
+    crate::win::machine_data_dir().join("update-failed.flag")
+}
+
+pub fn write_failed_flag(version: &str, error: &str) {
+    let clean: String = error.chars().filter(|c| *c != '\n' && *c != '\r').take(300).collect();
+    let _ = write_atomic(&failed_flag_path(), &format!("{version}\n{clean}"));
+}
+
+/// Baixa somente os arquivos alterados/novos, conferindo tamanho e SHA-256.
+/// O PCPulseSvc novo (ou copia local, se nao mudou) fica fora da pasta do
+/// programa para aplicar a troca depois que o servico parar.
+pub fn stage_delta_update(rel: &Release, app_dir: &Path) -> Result<StagedUpdate, String> {
     let staging = crate::win::machine_data_dir().join("update_staging");
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-
-    let mut changed = Vec::new();
-    for f in &rel.manifest.files {
-        let local_path = app_dir.join(&f.name);
-        let same = match sha256_file_and_size(&local_path) {
-            Ok((sz, h)) => sz == f.size && h.eq_ignore_ascii_case(&f.sha256),
-            Err(_) => false,
-        };
-        if same {
-            continue;
+    let result = (|| {
+        let mut changed = Vec::new();
+        for f in &rel.manifest.files {
+            let local_path = app_dir.join(&f.name);
+            let same = match sha256_file_and_size(&local_path) {
+                Ok((sz, h)) => sz == f.size && h.eq_ignore_ascii_case(&f.sha256),
+                Err(_) => false,
+            };
+            let staged = staging.join(&f.name);
+            if same {
+                if f.name.eq_ignore_ascii_case("PCPulseSvc.exe") {
+                    fs::copy(&local_path, &staged).map_err(|e| format!("copiar atualizador: {e}"))?;
+                }
+                continue;
+            }
+            download_verified_file(&f.url, &staged, f.size, &f.sha256)?;
+            changed.push(f.name.clone());
         }
-        let staged = staging.join(&f.name);
-        if let Err(e) = download_verified_file(&f.url, &staged, f.size, &f.sha256) {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(e);
+        let manifest_json = serde_json::json!({
+            "version": rel.version,
+            "changed": changed,
+            "files": rel.manifest.files.iter().map(|f| serde_json::json!({
+                "name": f.name, "size": f.size, "sha256": f.sha256, "url": f.url
+            })).collect::<Vec<_>>()
+        });
+        fs::write(staging.join("update.json"), manifest_json.to_string()).map_err(|e| e.to_string())?;
+        let updater = staging.join("PCPulseSvc.exe");
+        if !updater.exists() {
+            return Err("atualizador nao ficou no staging".into());
         }
-        changed.push(f.name.clone());
-    }
-
-    let flag_path = crate::win::machine_data_dir().join("updated.flag");
-    if changed.is_empty() {
-        let _ = fs::write(&flag_path, &rel.version);
+        Ok(StagedUpdate { version: rel.version.clone(), staging: staging.clone(), changed, updater })
+    })();
+    if result.is_err() {
         let _ = fs::remove_dir_all(&staging);
-        return Ok(());
+    }
+    result
+}
+
+fn verify_file(path: &Path, size: u64, sha256: &str) -> Result<(), String> {
+    let (actual, got) = sha256_file_and_size(path)?;
+    if actual != size || !got.eq_ignore_ascii_case(sha256) {
+        return Err(format!("{} nao confere apos copiar ({actual}/{size})", path.display()));
+    }
+    Ok(())
+}
+
+/// Aplica o staging com copia conferida e volta atras se qualquer troca falhar.
+/// Quem chama e o atualizador separado, com servico e app ja parados.
+pub fn apply_staged_update(staging: &Path, app_dir: &Path) -> Result<String, String> {
+    let raw = fs::read(staging.join("update.json")).map_err(|e| format!("ler update.json: {e}"))?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| format!("update.json invalido: {e}"))?;
+    let version = v["version"].as_str().unwrap_or("").to_string();
+    if version.is_empty() {
+        return Err("update.json sem versao".into());
+    }
+    let changed: Vec<String> = v["changed"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let files: Vec<ManifestFile> = v["files"].as_array().map(|a| a.iter().filter_map(|item| {
+        let name = item["name"].as_str()?.to_string();
+        if !REQUIRED_FILES.iter().any(|r| r.eq_ignore_ascii_case(&name)) { return None; }
+        Some(ManifestFile {
+            name,
+            size: item["size"].as_u64()?,
+            sha256: item["sha256"].as_str()?.to_string(),
+            url: item["url"].as_str().unwrap_or("").to_string(),
+        })
+    }).collect()).unwrap_or_default();
+    if files.len() != REQUIRED_FILES.len() {
+        return Err("update.json incompleto".into());
     }
 
-    let script_path = crate::win::machine_data_dir().join("apply_update.ps1");
-    let mut lines = Vec::new();
-    lines.push("Stop-Service -Name 'PCPulseFpsSvc' -Force -ErrorAction SilentlyContinue".to_string());
-    lines.push("Stop-Process -Name 'PCPulse' -Force -ErrorAction SilentlyContinue".to_string());
-    lines.push("Stop-Process -Name 'PCPulseSvc' -Force -ErrorAction SilentlyContinue".to_string());
-    lines.push("Stop-Process -Name 'PresentMon' -Force -ErrorAction SilentlyContinue".to_string());
-    lines.push("Start-Sleep -Milliseconds 1200".to_string());
+    let mut replaced: Vec<String> = Vec::new();
+    let apply = (|| -> Result<(), String> {
+        for name in &changed {
+            let Some(f) = files.iter().find(|f| f.name.eq_ignore_ascii_case(name)) else {
+                return Err(format!("arquivo alterado fora do manifesto: {name}"));
+            };
+            let src = staging.join(name);
+            verify_file(&src, f.size, &f.sha256)?;
+            let dst = app_dir.join(name);
+            let tmp = app_dir.join(format!("{name}.tmp-update"));
+            let old = app_dir.join(format!("{name}.old-update"));
+            let _ = fs::remove_file(&tmp);
+            let _ = fs::remove_file(&old);
+            fs::copy(&src, &tmp).map_err(|e| format!("copiar {name}: {e}"))?;
+            verify_file(&tmp, f.size, &f.sha256)?;
+            if dst.exists() {
+                fs::rename(&dst, &old).map_err(|e| format!("guardar {name} antigo: {e}"))?;
+            }
+            if let Err(e) = fs::rename(&tmp, &dst) {
+                if old.exists() {
+                    let _ = fs::rename(&old, &dst);
+                }
+                return Err(format!("trocar {name}: {e}"));
+            }
+            replaced.push(name.clone());
+        }
+        for f in &files {
+            verify_file(&app_dir.join(&f.name), f.size, &f.sha256)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = apply {
+        for name in replaced.iter().rev() {
+            let dst = app_dir.join(name);
+            let old = app_dir.join(format!("{name}.old-update"));
+            let _ = fs::remove_file(&dst);
+            if old.exists() {
+                let _ = fs::rename(&old, &dst);
+            }
+        }
+        for name in &changed {
+            let _ = fs::remove_file(app_dir.join(format!("{name}.tmp-update")));
+        }
+        return Err(e);
+    }
+
     for name in &changed {
-        let src = staging.join(name);
-        let dst = app_dir.join(name);
-        lines.push(format!(
-            "Copy-Item -LiteralPath '{}' -Destination '{}' -Force",
-            src.to_string_lossy().replace('\'', "''"),
-            dst.to_string_lossy().replace('\'', "''")
-        ));
+        let _ = fs::remove_file(app_dir.join(format!("{name}.old-update")));
     }
-    lines.push(format!(
-        "Set-Content -LiteralPath '{}' -Value '{}' -NoNewline -Encoding UTF8",
-        flag_path.to_string_lossy().replace('\'', "''"),
-        rel.version.replace('\'', "''")
-    ));
-    lines.push(format!(
-        "Remove-Item -LiteralPath '{}' -Recurse -Force -ErrorAction SilentlyContinue",
-        staging.to_string_lossy().replace('\'', "''")
-    ));
-    lines.push("Start-Service -Name 'PCPulseFpsSvc' -ErrorAction SilentlyContinue".to_string());
+    write_atomic(&flag_path(), &version)?;
+    let _ = fs::remove_file(failed_flag_path());
+    Ok(version)
+}
 
-    fs::write(&script_path, lines.join("\r\n")).map_err(|e| e.to_string())?;
-    std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-            &script_path.to_string_lossy(),
-        ])
+/// Inicia o atualizador fora da arvore do servico. Sem isso, parar o servico
+/// podia matar o script filho no meio da troca e a atualizacao ficava parada.
+pub fn spawn_detached_updater(staged: &StagedUpdate, app_dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new(&staged.updater)
+        .arg("--apply-update")
+        .arg(&staged.staging)
+        .arg(app_dir)
+        .arg(&staged.version)
+        .creation_flags(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("iniciar script de atualizacao: {e}"))?;
+        .map_err(|e| format!("iniciar atualizador separado: {e}"))?;
     Ok(())
 }
 
@@ -381,16 +487,47 @@ pub fn update_dir() -> PathBuf {
     std::env::temp_dir().join("PCPulseUpdate")
 }
 
-pub fn wait_flag(version: &str, timeout: Duration) -> bool {
-    let flag = crate::win::machine_data_dir().join("updated.flag");
+pub enum UpdateOutcome {
+    Updated(String),
+    Failed(String),
+    Timeout,
+}
+
+pub fn wait_outcome(version: &str, timeout: Duration) -> UpdateOutcome {
     let start = std::time::Instant::now();
     while start.elapsed() < timeout {
-        if let Ok(text) = fs::read_to_string(&flag) {
-            if text.trim().trim_start_matches('v') == version {
-                return true;
+        if let Ok(text) = fs::read_to_string(flag_path()) {
+            let got = text.trim().trim_start_matches('v').to_string();
+            if !got.is_empty() && !is_newer(version, &got) {
+                return UpdateOutcome::Updated(got);
+            }
+        }
+        if let Ok(text) = fs::read_to_string(failed_flag_path()) {
+            let mut lines = text.lines();
+            let got = lines.next().unwrap_or("").trim().trim_start_matches('v');
+            if got == version {
+                return UpdateOutcome::Failed(lines.next().unwrap_or("falha desconhecida").to_string());
             }
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    false
+    UpdateOutcome::Timeout
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_exige_os_tres_arquivos() {
+        let raw = br#"{"version":"99.0.0","files":[{"name":"PCPulse.exe","size":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/diegovansavis/pcpulsefps/releases/download/v99.0.0/PCPulse.exe"}]}"#;
+        assert!(parse_manifest(raw).is_err());
+    }
+
+    #[test]
+    fn versao_maior_ou_igual_nao_atualiza() {
+        assert!(is_newer("2.6.0", "2.5.0"));
+        assert!(!is_newer("2.5.0", "2.5.0"));
+        assert!(!is_newer("2.4.0", "2.5.0"));
+    }
 }

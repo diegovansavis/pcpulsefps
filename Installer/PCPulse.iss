@@ -1,6 +1,6 @@
 #define MyAppName "PCPulse FPS"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.3.0"
+  #define MyAppVersion "2.6.0"
 #endif
 #define MyAppPublisher "PCPulse"
 #define MyAppExeName "PCPulse.exe"
@@ -95,11 +95,8 @@ begin
   SaveStringToFile(ScriptPath,
     '$ErrorActionPreference = "Stop"' + #13#10 +
     '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12' + #13#10 +
-    '$hdr = @{ "User-Agent" = "PCPulseFPS-Installer"; "Accept" = "application/vnd.github+json" }' + #13#10 +
-    '$rel = Invoke-RestMethod -Uri "https://api.github.com/repos/diegovansavis/pcpulsefps/releases/latest" -Headers $hdr -TimeoutSec 15' + #13#10 +
-    '$mAsset = $rel.assets | Where-Object { $_.name -eq "manifest.json" } | Select-Object -First 1' + #13#10 +
-    'if (-not $mAsset) { throw "manifest_missing" }' + #13#10 +
-    '$manifest = Invoke-RestMethod -Uri $mAsset.browser_download_url -Headers $hdr -TimeoutSec 15' + #13#10 +
+    '$hdr = @{ "User-Agent" = "PCPulseFPS-Installer" }' + #13#10 +
+    '$manifest = Invoke-RestMethod -Uri "https://github.com/diegovansavis/pcpulsefps/releases/latest/download/manifest.json" -Headers $hdr -TimeoutSec 15' + #13#10 +
     'foreach ($req in @("PCPulse.exe", "PCPulseSvc.exe", "PresentMon.exe")) { if (-not ($manifest.files | Where-Object { $_.name -eq $req })) { throw "manifest_missing_file" } }' + #13#10 +
     '$stage = "' + StagingDir + '"' + #13#10 +
     'foreach ($f in $manifest.files) {' + #13#10 +

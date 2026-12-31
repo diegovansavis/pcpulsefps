@@ -130,6 +130,12 @@ fn main() {
         "--console" => {
             run_pipe_worker();
         }
+        "--apply-update" => {
+            let staging = std::path::PathBuf::from(args.get(1).cloned().unwrap_or_default());
+            let app_dir = std::path::PathBuf::from(args.get(2).cloned().unwrap_or_default());
+            let version = args.get(3).cloned().unwrap_or_default();
+            std::process::exit(apply_update_main(&staging, &app_dir, &version));
+        }
         _ => {
             run_dispatcher();
         }
@@ -367,25 +373,155 @@ fn ctrl_worker() {
                 CloseHandle(pipe);
             }
             if txt.contains("UPDATE") && !STOP.load(Ordering::SeqCst) {
-                let _ = std::thread::Builder::new().name("pcpulse-update".into()).spawn(service_update);
+                let requested = txt.split_whitespace().nth(1).unwrap_or("").trim().to_string();
+                let _ = std::thread::Builder::new().name("pcpulse-update".into()).spawn(move || service_update(requested));
             }
         }
     }
 }
 
-fn service_update() {
-    if STOP.load(Ordering::SeqCst) {
+static UPDATING: AtomicBool = AtomicBool::new(false);
+
+fn service_update(requested: String) {
+    if STOP.load(Ordering::SeqCst) || UPDATING.swap(true, Ordering::SeqCst) {
         return;
     }
-    match pcpulse::update::check_latest() {
-        Ok(Some(rel)) => {
-            let app_dir = pcpulse::win::exe_dir();
-            if let Err(e) = pcpulse::update::apply_delta_update(&rel, &app_dir) {
-                pcpulse::log::error_machine("svc update delta", e);
+    let outcome = (|| -> Result<bool, String> {
+        let rel = pcpulse::update::check_latest()?.ok_or_else(|| "nenhuma atualizacao encontrada pelo servico".to_string())?;
+        if !requested.is_empty() && pcpulse::update::is_newer(&requested, &rel.version) {
+            return Err(format!("servico achou {}, anterior a {} pedida", rel.version, requested));
+        }
+        let app_dir = pcpulse::win::exe_dir();
+        let staged = pcpulse::update::stage_delta_update(&rel, &app_dir)?;
+        if staged.changed.is_empty() {
+            let _version = pcpulse::update::apply_staged_update(&staged.staging, &app_dir)?;
+            let _ = std::fs::remove_dir_all(&staged.staging);
+            return Ok(false);
+        }
+        pcpulse::update::spawn_detached_updater(&staged, &app_dir)?;
+        Ok(true)
+    })();
+    match outcome {
+        Ok(stop_service) => {
+            if stop_service {
+                // O atualizador separado espera este servico parar, troca os
+                // arquivos conferidos, grava a bandeira e sobe o servico novo.
+                STOP.store(true, Ordering::SeqCst);
+            } else {
+                UPDATING.store(false, Ordering::SeqCst);
             }
         }
-        Ok(None) => {}
-        Err(e) => pcpulse::log::error_machine("svc update check", e),
+        Err(e) => {
+            UPDATING.store(false, Ordering::SeqCst);
+            pcpulse::log::error_machine("svc update", &e);
+            if !requested.is_empty() {
+                pcpulse::update::write_failed_flag(&requested, &e);
+            }
+        }
+    }
+}
+
+fn service_state() -> Option<u32> {
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() { return None; }
+        let wname = pcpulse::win::wide(SERVICE_NAME);
+        let svc = OpenServiceW(scm, wname.as_ptr(), SERVICE_QUERY_STATUS);
+        if svc.is_null() {
+            CloseServiceHandle(scm);
+            return None;
+        }
+        let mut st: SERVICE_STATUS = std::mem::zeroed();
+        let ok = QueryServiceStatus(svc, &mut st);
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        if ok == 0 { None } else { Some(st.dwCurrentState) }
+    }
+}
+
+fn start_service() -> Result<(), String> {
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() { return Err(pcpulse::win::last_error()); }
+        let wname = pcpulse::win::wide(SERVICE_NAME);
+        let svc = OpenServiceW(scm, wname.as_ptr(), SERVICE_START | SERVICE_QUERY_STATUS);
+        if svc.is_null() {
+            let e = pcpulse::win::last_error();
+            CloseServiceHandle(scm);
+            return Err(e);
+        }
+        let ok = StartServiceW(svc, 0, std::ptr::null());
+        let err = GetLastError();
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        // 1056 = ja rodando.
+        if ok == 0 && err != 1056 {
+            return Err(format!("StartService erro Win32 {err}"));
+        }
+        Ok(())
+    }
+}
+
+fn kill_process_by_name(name: &str) {
+    unsafe {
+        let snap = windows_sys::Win32::System::Diagnostics::ToolHelp::CreateToolhelp32Snapshot(0x2, 0);
+        if snap == INVALID_HANDLE_VALUE { return; }
+        let mut me: windows_sys::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W = std::mem::zeroed();
+        me.dwSize = std::mem::size_of_val(&me) as u32;
+        if windows_sys::Win32::System::Diagnostics::ToolHelp::Process32FirstW(snap, &mut me) != 0 {
+            loop {
+                let n = pcpulse::win::from_wide(&me.szExeFile);
+                if n.eq_ignore_ascii_case(name) && me.th32ProcessID != std::process::id() {
+                    let hp = windows_sys::Win32::System::Threading::OpenProcess(0x0001, 0, me.th32ProcessID);
+                    if !hp.is_null() {
+                        let _ = TerminateProcess(hp, 0);
+                        CloseHandle(hp);
+                    }
+                }
+                if windows_sys::Win32::System::Diagnostics::ToolHelp::Process32NextW(snap, &mut me) == 0 { break; }
+            }
+        }
+        CloseHandle(snap);
+    }
+}
+
+fn apply_update_main(staging: &std::path::Path, app_dir: &std::path::Path, version: &str) -> i32 {
+    // Espera o servico antigo parar de verdade antes de trocar qualquer arquivo.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        match service_state() {
+            Some(state) if state == SERVICE_STOPPED => break,
+            None => break,
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+    if service_state().map(|s| s != SERVICE_STOPPED).unwrap_or(false) {
+        let e = "servico nao parou para aplicar a atualizacao";
+        pcpulse::log::error_machine("atualizador", e);
+        pcpulse::update::write_failed_flag(version, e);
+        let _ = start_service();
+        return 1;
+    }
+    kill_process_by_name("PresentMon.exe");
+    kill_process_by_name("PCPulse.exe");
+    std::thread::sleep(Duration::from_millis(700));
+
+    match pcpulse::update::apply_staged_update(staging, app_dir) {
+        Ok(_) => {
+            let _ = std::fs::remove_dir_all(staging);
+            if let Err(e) = start_service() {
+                pcpulse::log::error_machine("atualizador servico", &e);
+                pcpulse::update::write_failed_flag(version, &e);
+                return 1;
+            }
+            0
+        }
+        Err(e) => {
+            pcpulse::log::error_machine("atualizador troca", &e);
+            pcpulse::update::write_failed_flag(version, &e);
+            let _ = start_service();
+            1
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-1. Overlay dentro do jogo: o monitor agora reafirma que fica por cima a cada desenho, então o jogo em tela cheia não passa mais na frente dele, sem injetar nada no jogo e sem burlar anticheat.
-2. RAM abreviada: em vez do código inteiro do pente, o overlay mostra só o essencial reconhecido sozinho, por exemplo RAM 8GB DDR5 4800, com capacidade somada dos pentes, geração DDR, DDR2, DDR3, DDR4 ou DDR5 e frequência detectadas automaticamente.
-3. FPS real do programa ou jogo em primeiro plano, número suavizado e programa leve, sem loop pesado travando computador de 8 GB.
-4. Ícone oficial mantido, instalador pequeno e atualização automática sem botão Depois, baixando só arquivos novos ou alterados com conferência de tamanho e SHA-256.
+1. Chegou atualização do PCPulse: o programa reconhece sozinho ao abrir e já aberto, avisa na bandeja do relógio e, ao clicar no aviso ou em Atualizar agora no menu da bandeja, baixa só os arquivos novos, instala e reabre sozinho, sem baixar instalador toda vez e sem botão Depois.
+2. Troca de arquivos corrigida: a atualização não fica mais parada no meio; um atualizador separado espera o serviço parar, troca cada arquivo conferindo tamanho e SHA-256 e, se algo falhar, volta para os arquivos antigos e avisa na bandeja.
+3. Overlay dentro do jogo e RAM abreviada mantidos: monitor por cima sem injetar nada no jogo e linha curta reconhecida sozinha, por exemplo RAM 8GB DDR5 4800.
+4. FPS real do programa ou jogo em primeiro plano, número suavizado, programa leve para computador de 8 GB, ícone oficial, instalador pequeno só para a primeira instalação e log só de erros.

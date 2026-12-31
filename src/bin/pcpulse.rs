@@ -9,7 +9,7 @@ use pcpulse::update;
 use std::collections::VecDeque;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 unsafe extern "system" {
     fn SetProcessDPIAware() -> i32;
 }
@@ -29,15 +29,18 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_UPDATE_GO: u32 = WM_APP + 2;
 const WM_UPDATE_NONE: u32 = WM_APP + 3;
 const WM_UPDATE_FAIL: u32 = WM_APP + 4;
+const WM_UPDATE_AVAILABLE: u32 = WM_APP + 5;
 const TIMER_RENDER: usize = 1;
 const TIMER_HOVER: usize = 2;
 const TIMER_INIT_UPDATE: usize = 3;
+const TIMER_REPEAT_UPDATE: usize = 4;
 const MENU_OVERLAY: u32 = 101;
 const MENU_LOCK: u32 = 102;
 const MENU_STARTUP: u32 = 103;
 const MENU_UPDATE: u32 = 104;
 const MENU_LOG: u32 = 105;
 const MENU_EXIT: u32 = 106;
+const MENU_UPDATE_NOW: u32 = 107;
 
 struct Ui {
     cfg: Config,
@@ -61,6 +64,10 @@ struct Ui {
     height: i32,
     close_rect: (i32, i32, i32, i32),
     update_version: String,
+    pending_update: Option<update::Release>,
+    update_checking: bool,
+    update_installing: bool,
+    last_update_balloon: Option<Instant>,
 }
 
 unsafe impl Send for Ui {}
@@ -102,6 +109,16 @@ fn set_tray_tip(hwnd: HWND, hicon: HICON, visible: bool) {
     copy_wide(&mut nid.szTip, tip);
     unsafe {
         Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn refresh_tray_tip(g: &Ui) {
+    if let Some(rel) = &g.pending_update {
+        let mut nid = make_nid(g.hwnd_tray, g.hicon);
+        copy_wide(&mut nid.szTip, &format!("Chegou atualização do PCPulse {} - botão direito: Atualizar agora", rel.version));
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+    } else {
+        set_tray_tip(g.hwnd_tray, g.hicon, g.overlay_visible);
     }
 }
 
@@ -465,7 +482,7 @@ impl Ui {
             ShowWindow(self.hwnd_overlay, SW_HIDE);
         }
         set_click_through(self.hwnd_overlay, true);
-        set_tray_tip(self.hwnd_tray, self.hicon, false);
+        refresh_tray_tip(self);
     }
 
     fn show_overlay(&mut self) {
@@ -480,7 +497,7 @@ impl Ui {
             ShowWindow(self.hwnd_overlay, SW_SHOWNA);
         }
         self.render();
-        set_tray_tip(self.hwnd_tray, self.hicon, true);
+        refresh_tray_tip(self);
     }
 
     fn toggle_overlay(&mut self) {
@@ -597,15 +614,19 @@ fn show_menu(hwnd: HWND) {
         if menu.is_null() {
             return;
         }
-        let (visible, locked) = {
+        let (visible, locked, pending_version) = {
             let g = ui().lock().unwrap_or_else(|e| e.into_inner());
-            (g.overlay_visible, g.cfg.locked)
+            (g.overlay_visible, g.cfg.locked, g.pending_update.as_ref().map(|r| r.version.clone()))
         };
         let add = |id: u32, text: &str, checked: bool| {
             let w = wide(text);
             let flags = MF_STRING | if checked { MF_CHECKED } else { 0 };
             AppendMenuW(menu, flags, id as usize, w.as_ptr());
         };
+        if let Some(version) = &pending_version {
+            add(MENU_UPDATE_NOW, &format!("Atualizar agora para {version}"), false);
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        }
         add(MENU_OVERLAY, "Mostrar overlay", visible);
         add(MENU_LOCK, "Travar posicao (clique sempre atravessa)", locked);
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
@@ -638,6 +659,9 @@ fn show_menu(hwnd: HWND) {
             MENU_UPDATE => {
                 spawn_update_check(true);
             }
+            MENU_UPDATE_NOW => {
+                start_pending_update();
+            }
             MENU_LOG => {
                 let dir = pcpulse::win::data_dir();
                 let _ = std::fs::create_dir_all(&dir);
@@ -662,7 +686,9 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     match msg {
         WM_TRAY => {
             let ev = (lparam as u32) & 0xFFFF;
-            if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+            if ev == NIN_BALLOONUSERCLICK {
+                start_pending_update();
+            } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                 show_menu(hwnd);
             } else if ev == WM_LBUTTONDBLCLK {
                 let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
@@ -674,6 +700,24 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             if wparam == TIMER_INIT_UPDATE {
                 unsafe { KillTimer(hwnd, TIMER_INIT_UPDATE) };
                 spawn_update_check(false);
+            } else if wparam == TIMER_REPEAT_UPDATE {
+                spawn_update_check(false);
+            }
+            0
+        }
+        WM_UPDATE_AVAILABLE => {
+            let (version, hicon, show_balloon) = {
+                let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
+                let version = g.pending_update.as_ref().map(|r| r.version.clone()).unwrap_or_default();
+                let show = g.last_update_balloon.map(|t| t.elapsed() >= Duration::from_secs(3600)).unwrap_or(true);
+                if show {
+                    g.last_update_balloon = Some(Instant::now());
+                }
+                refresh_tray_tip(&g);
+                (version, g.hicon, show)
+            };
+            if show_balloon && !version.is_empty() {
+                tray_balloon(hwnd, hicon, "Chegou atualização do PCPulse", &format!("Versão {version} pronta. Clique neste aviso para atualizar agora; o programa baixa, instala e reabre sozinho."));
             }
             0
         }
@@ -682,7 +726,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 let g = ui().lock().unwrap_or_else(|e| e.into_inner());
                 (g.update_version.clone(), g.hicon)
             };
-            tray_balloon(hwnd, hicon, "Atualizando o PCPulse FPS", &format!("Instalando a versao {} em segundo plano. O app reabre sozinho.", version));
+            tray_balloon(hwnd, hicon, "Atualizando o PCPulse FPS", &format!("Instalando a versão {} em segundo plano. O app reabre sozinho.", version));
             let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
             g.show_update_exit();
             0
@@ -694,7 +738,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_UPDATE_FAIL => {
             let hicon = ui().lock().unwrap_or_else(|e| e.into_inner()).hicon;
-            tray_balloon(hwnd, hicon, APP_NAME, "Nao foi possivel verificar ou baixar a atualizacao agora. Tente de novo mais tarde.");
+            tray_balloon(hwnd, hicon, APP_NAME, "Não foi possível atualizar agora. O aviso continua na bandeja: botão direito > Atualizar agora para tentar de novo.");
             0
         }
         WM_DESTROY => {
@@ -725,7 +769,7 @@ impl Ui {
 
 // ---------------------------------------------------------------- atualizacao
 
-fn request_service_update() -> bool {
+fn request_service_update(version: &str) -> bool {
     let name = wide(r"\\.\pipe\pcpulsefps_ctrl");
     unsafe {
         let h = windows_sys::Win32::Storage::FileSystem::CreateFileW(
@@ -740,7 +784,8 @@ fn request_service_update() -> bool {
         if h == INVALID_HANDLE_VALUE {
             return false;
         }
-        let msg = b"UPDATE\n";
+        let msg = format!("UPDATE {version}\n");
+        let msg = msg.as_bytes();
         let mut written = 0u32;
         let ok = windows_sys::Win32::Storage::FileSystem::WriteFile(h, msg.as_ptr(), msg.len() as u32, &mut written, std::ptr::null_mut());
         CloseHandle(h);
@@ -760,59 +805,102 @@ fn prepare_update(rel: &update::Release) -> Result<(), String> {
         .arg(&exe)
         .spawn()
         .map_err(|e| format!("iniciar helper: {e}"))?;
-    if !request_service_update() {
+    if !request_service_update(&rel.version) {
         return Err("servico PCPulseFpsSvc nao respondeu".into());
     }
     Ok(())
 }
 
 fn spawn_update_check(manual: bool) {
+    {
+        let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
+        if g.update_checking || g.update_installing {
+            return;
+        }
+        g.update_checking = true;
+    }
     let _ = std::thread::Builder::new().name("pcpulse-update-check".into()).spawn(move || update_check_thread(manual));
+}
+
+fn start_pending_update() {
+    let rel = {
+        let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
+        if g.update_installing {
+            return;
+        }
+        let Some(rel) = g.pending_update.clone() else { return };
+        g.update_installing = true;
+        g.update_version = rel.version.clone();
+        rel
+    };
+    let hwnd = ui().lock().unwrap_or_else(|e| e.into_inner()).hwnd_tray as usize;
+    let _ = std::thread::Builder::new().name("pcpulse-update-install".into()).spawn(move || {
+        let hwnd = hwnd as HWND;
+        match prepare_update(&rel) {
+            Ok(()) => { unsafe { PostMessageW(hwnd, WM_UPDATE_GO, 0, 0) }; }
+            Err(e) => {
+                pcpulse::log::error("atualizacao", &e);
+                {
+                    let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
+                    g.update_installing = false;
+                }
+                unsafe { PostMessageW(hwnd, WM_UPDATE_FAIL, 0, 0) };
+            }
+        }
+    });
 }
 
 fn update_check_thread(manual: bool) {
     let hwnd = ui().lock().unwrap_or_else(|e| e.into_inner()).hwnd_tray;
-    if std::env::var_os("PCPULSE_NO_UPDATE").is_some() {
-        if manual {
-            unsafe { PostMessageW(hwnd, WM_UPDATE_NONE, 0, 0) };
+    let finish = |msg: Option<u32>| {
+        {
+            let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
+            g.update_checking = false;
         }
+        if let Some(msg) = msg {
+            unsafe { PostMessageW(hwnd, msg, 0, 0) };
+        }
+    };
+    if std::env::var_os("PCPULSE_NO_UPDATE").is_some() {
+        finish(if manual { Some(WM_UPDATE_NONE) } else { None });
         return;
     }
     match update::check_latest() {
-        Ok(Some(rel)) => match prepare_update(&rel) {
-            Ok(()) => {
-                {
-                    let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
-                    g.update_version = rel.version.clone();
+        Ok(Some(rel)) => {
+            {
+                let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
+                let is_new_pending = g.pending_update.as_ref().map(|r| r.version != rel.version).unwrap_or(true);
+                if is_new_pending {
+                    g.last_update_balloon = None;
                 }
-                unsafe { PostMessageW(hwnd, WM_UPDATE_GO, 0, 0) };
+                g.pending_update = Some(rel);
             }
-            Err(e) => {
-                pcpulse::log::error("atualizacao", &e);
-                if manual {
-                    unsafe { PostMessageW(hwnd, WM_UPDATE_FAIL, 0, 0) };
-                }
-            }
-        },
+            finish(Some(WM_UPDATE_AVAILABLE));
+        }
         Ok(None) => {
-            if manual {
-                unsafe { PostMessageW(hwnd, WM_UPDATE_NONE, 0, 0) };
+            {
+                let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
+                g.pending_update = None;
+                refresh_tray_tip(&g);
             }
+            finish(if manual { Some(WM_UPDATE_NONE) } else { None });
         }
         Err(e) => {
-            pcpulse::log::error("atualizacao", &e);
-            if manual {
-                unsafe { PostMessageW(hwnd, WM_UPDATE_FAIL, 0, 0) };
-            }
+            // Falha de rede nao apaga aviso ja conhecido nem vira "sem internet"
+            // no log como sucesso: registra o erro e tenta no proximo ciclo.
+            pcpulse::log::error("atualizacao check", &e);
+            finish(if manual { Some(WM_UPDATE_FAIL) } else { None });
         }
     }
 }
 
 fn run_relaunch_helper(version: &str, exe_path: &str) {
-    let ok = update::wait_flag(version, Duration::from_secs(300));
-    let _ = ok;
+    let arg = match update::wait_outcome(version, Duration::from_secs(300)) {
+        update::UpdateOutcome::Updated(_) => "--updated",
+        update::UpdateOutcome::Failed(_) | update::UpdateOutcome::Timeout => "--update-failed",
+    };
     std::thread::sleep(Duration::from_millis(900));
-    let _ = std::process::Command::new(exe_path).arg("--updated").spawn();
+    let _ = std::process::Command::new(exe_path).arg(arg).spawn();
 }
 
 fn cleanup_temp_update() {
@@ -956,6 +1044,10 @@ fn main() {
             height: 0,
             close_rect: (0, 0, 0, 0),
             update_version: String::new(),
+            pending_update: None,
+            update_checking: false,
+            update_installing: false,
+            last_update_balloon: None,
         };
         let _ = UI.set(Mutex::new(state));
         let start_visible = ui().lock().unwrap().cfg.overlay_enabled;
@@ -976,13 +1068,17 @@ fn main() {
         set_tray_tip(hwnd_tray, hicon, start_visible);
         SetTimer(hwnd_overlay, TIMER_RENDER, 250, None);
         SetTimer(hwnd_overlay, TIMER_HOVER, 100, None);
-        if needs_balloon {
+        if args.iter().any(|a| a == "--updated") {
+            tray_balloon(hwnd_tray, hicon, "PCPulse FPS atualizado", &format!("Você está na versão {}.", update::CURRENT));
+        } else if args.iter().any(|a| a == "--update-failed") {
+            tray_balloon(hwnd_tray, hicon, "Atualização do PCPulse não concluiu", "O programa antigo continua funcionando. Botão direito no ícone > Atualizar agora para tentar de novo.");
+        } else if needs_balloon {
             tray_balloon(hwnd_tray, hicon, "PCPulse FPS esta rodando", "O overlay fica por cima dos jogos. Botao direito no icone abre as opcoes.");
         }
-        // Checagem automatica de atualizacao alguns segundos apos abrir (e a cada 6 h).
+        // Reconhece atualizacao sozinho ao abrir e com o programa ja aberto.
+        // Havendo versao nova, avisa na bandeja e espera o clique em atualizar.
         SetTimer(hwnd_tray, TIMER_INIT_UPDATE, 8000, None);
-        let mut repeat = SetTimer(hwnd_tray, 4, 6 * 60 * 60 * 1000, None);
-        let _ = &mut repeat;
+        SetTimer(hwnd_tray, TIMER_REPEAT_UPDATE, 15 * 60 * 1000, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
