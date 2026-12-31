@@ -14,12 +14,12 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND, ReadFile, WriteFile,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND, ReadFile, WriteFile,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::CreateEventW;
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, CreatePipe, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -104,6 +104,56 @@ unsafe fn accept_pipe(pipe: HANDLE) -> bool {
     }
     unsafe { CloseHandle(ev) };
     connected
+}
+
+/// Leitura em pipe sobreposto (FILE_FLAG_OVERLAPPED): sem isso o aceite
+/// com OVERLAPPED ficava esperando evento que nunca sinalizava, a
+/// instancia ficava ocupada e o clique em atualizar nao chegava.
+unsafe fn read_overlapped(pipe: HANDLE, buf: &mut [u8]) -> Option<u32> {
+    let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if ev.is_null() { return None; }
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.hEvent = ev;
+    let mut n = 0u32;
+    let ok = unsafe { ReadFile(pipe, buf.as_mut_ptr(), buf.len() as u32, &mut n, &mut ov) };
+    let result = if ok != 0 {
+        Some(n)
+    } else if unsafe { GetLastError() } == 997 {
+        // ERROR_IO_PENDING: espera com teto para nao prender o servico.
+        let w = unsafe { WaitForSingleObject(ev, 5000) };
+        if w == WAIT_OBJECT_0 {
+            let mut done = 0u32;
+            if (unsafe { GetOverlappedResult(pipe, &ov, &mut done, 0) }) != 0 { Some(done) } else { None }
+        } else {
+            unsafe { windows_sys::Win32::System::IO::CancelIoEx(pipe, &ov) };
+            None
+        }
+    } else { None };
+    unsafe { CloseHandle(ev) };
+    result
+}
+
+unsafe fn write_overlapped(pipe: HANDLE, data: &[u8]) -> bool {
+    let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if ev.is_null() { return false; }
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.hEvent = ev;
+    let mut written = 0u32;
+    let ok = unsafe { WriteFile(pipe, data.as_ptr(), data.len() as u32, &mut written, &mut ov) };
+    let result = if ok != 0 {
+        written as usize == data.len()
+    } else if unsafe { GetLastError() } == 997 {
+        let w = unsafe { WaitForSingleObject(ev, 5000) };
+        if w == WAIT_OBJECT_0 {
+            let mut done = 0u32;
+            (unsafe { GetOverlappedResult(pipe, &ov, &mut done, 0) }) != 0 && done as usize == data.len()
+        } else {
+            unsafe { windows_sys::Win32::System::IO::CancelIoEx(pipe, &ov) };
+            false
+        }
+    } else { false };
+    unsafe { CloseHandle(ev) };
+    result
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -212,12 +262,42 @@ fn install_service() -> i32 {
             lpDescription: wdesc.as_ptr() as *mut u16,
         };
         ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, (&desc as *const SERVICE_DESCRIPTIONW).cast());
-        let _ = StartServiceW(svc, 0, std::ptr::null());
+        // Windows reinicia o servico sozinho se ele cair (5 s, 3 tentativas).
+        let mut actions = [
+            SC_ACTION { Type: SC_ACTION_RESTART, Delay: 5000 },
+            SC_ACTION { Type: SC_ACTION_RESTART, Delay: 5000 },
+            SC_ACTION { Type: SC_ACTION_RESTART, Delay: 15000 },
+        ];
+        let failure = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 86400,
+            lpRebootMsg: std::ptr::null_mut(),
+            lpCommand: std::ptr::null_mut(),
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_mut_ptr(),
+        };
+        ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, (&failure as *const SERVICE_FAILURE_ACTIONSW).cast());
+        let flag = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: 1 };
+        ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, (&flag as *const SERVICE_FAILURE_ACTIONS_FLAG).cast());
+        let started = StartServiceW(svc, 0, std::ptr::null());
+        if started == 0 && GetLastError() != 1056 {
+            eprintln!("StartService falhou: {}", pcpulse::win::last_error());
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return 1;
+        }
+        // So declara instalado com o servico rodando de verdade.
+        let mut running = false;
+        for _ in 0..25 {
+            let mut q: SERVICE_STATUS = std::mem::zeroed();
+            if QueryServiceStatus(svc, &mut q) != 0 && q.dwCurrentState == SERVICE_RUNNING {
+                running = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
-        // Espera curta para o servico subir antes do instalador seguir.
-        std::thread::sleep(Duration::from_millis(600));
-        0
+        if running { 0 } else { 1 }
     }
 }
 
@@ -348,7 +428,7 @@ fn ctrl_worker() {
             let sa = sec.as_ref().map(|s| s.ptr()).unwrap_or(std::ptr::null());
             let pipe = CreateNamedPipeW(
                 wname.as_ptr(),
-                PIPE_ACCESS_INBOUND,
+                PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 4,
                 512,
@@ -365,8 +445,7 @@ fn ctrl_worker() {
                 continue;
             }
             let mut buf = [0u8; 128];
-            let mut n = 0u32;
-            let _ = unsafe { ReadFile(pipe, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut()) };
+            let n = unsafe { read_overlapped(pipe, &mut buf) }.unwrap_or(0);
             let txt = String::from_utf8_lossy(&buf[..n as usize]).to_ascii_uppercase();
             unsafe {
                 DisconnectNamedPipe(pipe);
@@ -386,6 +465,7 @@ fn service_update(requested: String) {
     if STOP.load(Ordering::SeqCst) || UPDATING.swap(true, Ordering::SeqCst) {
         return;
     }
+    pcpulse::update::clear_outcome_flags();
     let outcome = (|| -> Result<bool, String> {
         let rel = pcpulse::update::check_latest()?.ok_or_else(|| "nenhuma atualizacao encontrada pelo servico".to_string())?;
         if !requested.is_empty() && pcpulse::update::is_newer(&requested, &rel.version) {
@@ -631,7 +711,7 @@ fn run_pipe_worker() {
             let sa = sec.as_ref().map(|s| s.ptr()).unwrap_or(std::ptr::null());
             let pipe = CreateNamedPipeW(
                 wpipe.as_ptr(),
-                PIPE_ACCESS_OUTBOUND,
+                PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 65536,
@@ -668,11 +748,7 @@ fn run_pipe_worker() {
                     g.snapshot()
                 };
                 last_sent = line;
-                let mut written = 0u32;
-                let ok = unsafe {
-                    WriteFile(pipe, last_sent.as_ptr(), last_sent.len() as u32, &mut written, std::ptr::null_mut())
-                };
-                if ok == 0 || written as usize != last_sent.len() {
+                if !unsafe { write_overlapped(pipe, last_sent.as_bytes()) } {
                     break;
                 }
             }

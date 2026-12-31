@@ -69,6 +69,7 @@ struct Ui {
     update_checking: bool,
     update_installing: bool,
     last_update_balloon: Option<Instant>,
+    last_update_error: String,
     fullscreen_hint_pending: bool,
     fullscreen_hint_shown: bool,
 }
@@ -815,44 +816,66 @@ impl Ui {
 
 // ---------------------------------------------------------------- atualizacao
 
-fn request_service_update(version: &str) -> bool {
-    let name = wide(r"\\.\pipe\pcpulsefps_ctrl");
-    unsafe {
-        let h = windows_sys::Win32::Storage::FileSystem::CreateFileW(
-            name.as_ptr(),
-            0x4000_0000, // GENERIC_WRITE
-            0,
-            std::ptr::null(),
-            windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        );
-        if h == INVALID_HANDLE_VALUE {
-            return false;
+fn request_service_update(version: &str) -> Result<(), String> {
+    // Espera o pipe liberar e tenta de novo: instancia ocupada nao pode
+    // virar "servico nao respondeu" na primeira tentativa.
+    let mut last_err = String::new();
+    for _ in 0..20 {
+        let name = wide(r"\\.\pipe\pcpulsefps_ctrl");
+        unsafe {
+            let h = windows_sys::Win32::Storage::FileSystem::CreateFileW(
+                name.as_ptr(),
+                0x4000_0000, // GENERIC_WRITE
+                0x0000_0001 | 0x0000_0002, // FILE_SHARE_READ | FILE_SHARE_WRITE
+                std::ptr::null(),
+                windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if h == INVALID_HANDLE_VALUE {
+                let code = GetLastError();
+                last_err = format!("pipe de controle erro Win32 {code}");
+                // 231 = todas as instancias ocupadas: espera liberar.
+                if code == 231 {
+                    windows_sys::Win32::System::Pipes::WaitNamedPipeW(name.as_ptr(), 500);
+                } else {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                continue;
+            }
+            let msg = format!("UPDATE {version}\n");
+            let msg = msg.as_bytes();
+            let mut written = 0u32;
+            let ok = windows_sys::Win32::Storage::FileSystem::WriteFile(h, msg.as_ptr(), msg.len() as u32, &mut written, std::ptr::null_mut());
+            let code = GetLastError();
+            CloseHandle(h);
+            if ok != 0 && written as usize == msg.len() {
+                return Ok(());
+            }
+            return Err(format!("escrever no pipe de controle erro Win32 {code}"));
         }
-        let msg = format!("UPDATE {version}\n");
-        let msg = msg.as_bytes();
-        let mut written = 0u32;
-        let ok = windows_sys::Win32::Storage::FileSystem::WriteFile(h, msg.as_ptr(), msg.len() as u32, &mut written, std::ptr::null_mut());
-        CloseHandle(h);
-        ok != 0 && written as usize == msg.len()
     }
+    Err(format!("servico PCPulseFpsSvc nao respondeu ({last_err})"))
 }
 
 fn prepare_update(rel: &update::Release) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = update::update_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let helper = dir.join("PCPulseHelper.exe");
+    // Nome unico por tentativa: ajudante antigo ainda esperando nao trava
+    // a copia nem a segunda tentativa.
+    let helper = dir.join(format!("PCPulseHelper-{}.exe", std::process::id()));
     std::fs::copy(&exe, &helper).map_err(|e| format!("copiar helper: {e}"))?;
-    std::process::Command::new(&helper)
+    let mut child = std::process::Command::new(&helper)
         .arg("--relaunch")
         .arg(&rel.version)
         .arg(&exe)
         .spawn()
         .map_err(|e| format!("iniciar helper: {e}"))?;
-    if !request_service_update(&rel.version) {
-        return Err("servico PCPulseFpsSvc nao respondeu".into());
+    if let Err(e) = request_service_update(&rel.version) {
+        let _ = child.kill();
+        let _ = std::fs::remove_file(&helper);
+        return Err(e);
     }
     Ok(())
 }
@@ -919,6 +942,7 @@ fn update_check_thread(manual: bool) {
                 if is_new_pending {
                     g.last_update_balloon = None;
                 }
+                g.last_update_error.clear();
                 g.pending_update = Some(rel);
             }
             finish(Some(WM_UPDATE_AVAILABLE));
@@ -932,9 +956,16 @@ fn update_check_thread(manual: bool) {
             finish(if manual { Some(WM_UPDATE_NONE) } else { None });
         }
         Err(e) => {
-            // Falha de rede nao apaga aviso ja conhecido nem vira "sem internet"
-            // no log como sucesso: registra o erro e tenta no proximo ciclo.
-            pcpulse::log::error("atualizacao check", &e);
+            // Falha de rede nao apaga aviso ja conhecido. Com ciclo de 30 s,
+            // registra uma vez por erro diferente, sem encher o log.
+            {
+                let mut g = ui().lock().unwrap_or_else(|e| e.into_inner());
+                if manual || g.last_update_error != e {
+                    g.last_update_error = e.clone();
+                    drop(g);
+                    pcpulse::log::error("atualizacao check", &e);
+                }
+            }
             finish(if manual { Some(WM_UPDATE_FAIL) } else { None });
         }
     }
@@ -1094,6 +1125,7 @@ fn main() {
             update_checking: false,
             update_installing: false,
             last_update_balloon: None,
+            last_update_error: String::new(),
             fullscreen_hint_pending: false,
             fullscreen_hint_shown: false,
         };
@@ -1125,8 +1157,9 @@ fn main() {
         }
         // Reconhece atualizacao sozinho ao abrir e com o programa ja aberto.
         // Havendo versao nova, avisa na bandeja e espera o clique em atualizar.
-        SetTimer(hwnd_tray, TIMER_INIT_UPDATE, 8000, None);
-        SetTimer(hwnd_tray, TIMER_REPEAT_UPDATE, 15 * 60 * 1000, None);
+        SetTimer(hwnd_tray, TIMER_INIT_UPDATE, 2000, None);
+        // PC fica na energia: confere a cada 30 s, leve, aviso quase na hora.
+        SetTimer(hwnd_tray, TIMER_REPEAT_UPDATE, 30 * 1000, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

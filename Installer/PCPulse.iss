@@ -1,6 +1,6 @@
 #define MyAppName "PCPulse FPS"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.7.0"
+  #define MyAppVersion "2.8.0"
 #endif
 #define MyAppPublisher "PCPulse"
 #define MyAppExeName "PCPulse.exe"
@@ -132,8 +132,8 @@ begin
     CopyRequiredFile('PCPulse.exe');
     CopyRequiredFile('PCPulseSvc.exe');
     CopyRequiredFile('PresentMon.exe');
-    if not Exec(ExpandConstant('{app}\PCPulseSvc.exe'), '--install', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-      RaiseException('Não foi possível instalar o serviço do PCPulse FPS. Tente instalar de novo como administrador.');
+    if (not Exec(ExpandConstant('{app}\PCPulseSvc.exe'), '--install', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+      RaiseException('Não foi possível instalar e iniciar o serviço do PCPulse FPS. Tente instalar de novo como administrador.');
     DelTree(StagingDir, True, True, True);
     if WizardSilent() then
     begin

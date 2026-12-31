@@ -328,6 +328,11 @@ pub fn failed_flag_path() -> PathBuf {
     crate::win::machine_data_dir().join("update-failed.flag")
 }
 
+pub fn clear_outcome_flags() {
+    let _ = fs::remove_file(flag_path());
+    let _ = fs::remove_file(failed_flag_path());
+}
+
 pub fn write_failed_flag(version: &str, error: &str) {
     let clean: String = error.chars().filter(|c| *c != '\n' && *c != '\r').take(300).collect();
     let _ = write_atomic(&failed_flag_path(), &format!("{version}\n{clean}"));
@@ -495,18 +500,31 @@ pub enum UpdateOutcome {
 
 pub fn wait_outcome(version: &str, timeout: Duration) -> UpdateOutcome {
     let start = std::time::Instant::now();
+    let started_at = std::time::SystemTime::now();
+    // Bandeira de tentativa anterior nao decide esta: so vale arquivo
+    // gravado depois que este ajudante comecou (folga de 2 s do relogio).
+    let fresh = |path: &Path| {
+        fs::metadata(path)
+            .and_then(|m| m.modified())
+            .map(|t| t + Duration::from_secs(2) >= started_at)
+            .unwrap_or(false)
+    };
     while start.elapsed() < timeout {
-        if let Ok(text) = fs::read_to_string(flag_path()) {
-            let got = text.trim().trim_start_matches('v').to_string();
-            if !got.is_empty() && !is_newer(version, &got) {
-                return UpdateOutcome::Updated(got);
+        if fresh(&flag_path()) {
+            if let Ok(text) = fs::read_to_string(flag_path()) {
+                let got = text.trim().trim_start_matches('v').to_string();
+                if !got.is_empty() && !is_newer(version, &got) {
+                    return UpdateOutcome::Updated(got);
+                }
             }
         }
-        if let Ok(text) = fs::read_to_string(failed_flag_path()) {
-            let mut lines = text.lines();
-            let got = lines.next().unwrap_or("").trim().trim_start_matches('v');
-            if got == version {
-                return UpdateOutcome::Failed(lines.next().unwrap_or("falha desconhecida").to_string());
+        if fresh(&failed_flag_path()) {
+            if let Ok(text) = fs::read_to_string(failed_flag_path()) {
+                let mut lines = text.lines();
+                let got = lines.next().unwrap_or("").trim().trim_start_matches('v');
+                if got == version {
+                    return UpdateOutcome::Failed(lines.next().unwrap_or("falha desconhecida").to_string());
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(500));
