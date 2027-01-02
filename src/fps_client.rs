@@ -1,12 +1,14 @@
 //! Cliente do pipe do servico PCPulseSvc: recebe a lista de apps com FPS
 //! suavizado (media de 1 s) e o 1% low, sem precisar de administrador.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
 };
+use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
 const PIPE_NAME: &str = r"\\.\pipe\pcpulsefps";
 
@@ -65,18 +67,24 @@ pub fn parse_snapshot(line: &str) -> Option<Vec<AppFps>> {
 }
 
 /// Inicia a thread que le o pipe e mantem o estado atualizado.
-pub fn start_client() -> Arc<Mutex<FpsState>> {
+/// Com o overlay oculto na bandeja ela nem conecta: sem cliente, o
+/// servico nao sobe o PresentMon/ETW, que e a parte pesada do PCPulse.
+pub fn start_client(active: Arc<AtomicBool>) -> Arc<Mutex<FpsState>> {
     let state = Arc::new(Mutex::new(FpsState::default()));
     let out = state.clone();
     let _ = std::thread::Builder::new()
         .name("pcpulse-fps-client".into())
-        .spawn(move || client_loop(out));
+        .spawn(move || client_loop(out, active));
     state
 }
 
-fn client_loop(state: Arc<Mutex<FpsState>>) {
+fn client_loop(state: Arc<Mutex<FpsState>>, active: Arc<AtomicBool>) {
     let name = crate::win::wide(PIPE_NAME);
     loop {
+        if !active.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
@@ -93,7 +101,7 @@ fn client_loop(state: Arc<Mutex<FpsState>>) {
             std::thread::sleep(Duration::from_millis(600));
             continue;
         }
-        read_session(handle, &state);
+        read_session(handle, &state, &active);
         unsafe { CloseHandle(handle) };
         // Servico caiu/reiniciou: limpa e tenta reconectar.
         if let Ok(mut g) = state.lock() {
@@ -104,10 +112,34 @@ fn client_loop(state: Arc<Mutex<FpsState>>) {
     }
 }
 
-fn read_session(handle: HANDLE, state: &Arc<Mutex<FpsState>>) {
+fn read_session(handle: HANDLE, state: &Arc<Mutex<FpsState>>, active: &AtomicBool) {
     let mut pending: Vec<u8> = Vec::with_capacity(4096);
     let mut buf = [0u8; 8192];
     loop {
+        // Overlay ocultado no meio da sessao: desconecta para o servico
+        // encerrar o PresentMon em vez de seguir capturando ETW a toa.
+        // PeekNamedPipe evita prender a thread num ReadFile bloqueante.
+        if !active.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut avail = 0u32;
+        let peeked = unsafe {
+            PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut avail,
+                std::ptr::null_mut(),
+            )
+        };
+        if peeked == 0 {
+            return;
+        }
+        if avail == 0 {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         let mut read = 0u32;
         let ok = unsafe { ReadFile(handle, buf.as_mut_ptr(), buf.len() as u32, &mut read, std::ptr::null_mut()) };
         if ok == 0 || read == 0 {

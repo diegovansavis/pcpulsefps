@@ -8,6 +8,7 @@ use pcpulse::hardware::{self, Info, Sensors};
 use pcpulse::update;
 use std::collections::VecDeque;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 unsafe extern "system" {
@@ -72,6 +73,10 @@ struct Ui {
     last_update_error: String,
     fullscreen_hint_pending: bool,
     fullscreen_hint_shown: bool,
+    /// Overlay visivel de verdade: liga/desliga sensores e PresentMon.
+    active: Arc<AtomicBool>,
+    /// Assinatura do ultimo desenho: igual = nao redesenha a toa.
+    last_render_sig: String,
 }
 
 unsafe impl Send for Ui {}
@@ -361,6 +366,21 @@ impl Ui {
             (ram_name, String::new(), fmt_opt(Some(snap.ram_used_mb), " MB"), fmt_opt(snap.ram_pct, "%")),
         ];
 
+        // Nada mudou na tela (desktop parado, mesmos numeros): nao
+        // redesenha o overlay inteiro no GDI+ 4x por segundo. So
+        // reafirma o topo, para o jogo sem borda nao cobrir o overlay.
+        let sig = format!(
+            "{rows:?}|{fps_text}|{}|{:?}|{:?}",
+            self.hover,
+            self.loc.map(|p| (p.x, p.y)),
+            self.fps_hist.iter().map(|v| v.round() as i32).collect::<Vec<_>>()
+        );
+        if sig == self.last_render_sig && self.width > 0 {
+            self.reaffirm_topmost();
+            return;
+        }
+        self.last_render_sig = sig;
+
         // Primeira passada: mede com um canvas de 1x1.
         let mut name_w = 0.0f32;
         let mut c1_w = 0.0f32;
@@ -487,9 +507,13 @@ impl Ui {
         self.width = w;
         self.height = h;
         self.push_layered(self.hwnd_overlay, &canvas, loc);
+        self.reaffirm_topmost();
+    }
+
+    fn reaffirm_topmost(&self) {
         // Jogo em tela cheia (janela sem borda / fullscreen otimizado do
         // Windows) entra por cima de janela topmost criada antes dele.
-        // Reafirmar o topo a cada desenho (250 ms, leve) traz o overlay de
+        // Reafirmar o topo a cada ciclo (250 ms, leve) traz o overlay de
         // volta para frente sem injetar nada no jogo nem burlar anticheat.
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd_overlay, GWL_EXSTYLE);
@@ -511,6 +535,14 @@ impl Ui {
 
     fn hide_overlay(&mut self, save: bool) {
         self.overlay_visible = false;
+        // Bandeja de verdade leve: sem timer de desenho/mouse, sem
+        // coleta de sensores e sem PresentMon/ETW rodando escondido.
+        self.active.store(false, Ordering::SeqCst);
+        self.last_render_sig.clear();
+        unsafe {
+            KillTimer(self.hwnd_overlay, TIMER_RENDER);
+            KillTimer(self.hwnd_overlay, TIMER_HOVER);
+        }
         self.cfg.overlay_enabled = false;
         self.hover = false;
         self.interactive = false;
@@ -528,6 +560,12 @@ impl Ui {
         self.cfg.overlay_enabled = true;
         self.cfg.save();
         self.overlay_visible = true;
+        self.active.store(true, Ordering::SeqCst);
+        self.last_render_sig.clear();
+        unsafe {
+            SetTimer(self.hwnd_overlay, TIMER_RENDER, 250, None);
+            SetTimer(self.hwnd_overlay, TIMER_HOVER, 100, None);
+        }
         self.hover = false;
         if self.cfg.locked {
             set_click_through(self.hwnd_overlay, true);
@@ -1017,9 +1055,10 @@ fn main() {
     }
 
     let info = hardware::detect_info();
-    let sensors = hardware::start_collector();
-    let fps = fps_client::start_client();
     let cfg = Config::load();
+    let active = Arc::new(AtomicBool::new(cfg.overlay_enabled));
+    let sensors = hardware::start_collector(active.clone());
+    let fps = fps_client::start_client(active.clone());
 
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
@@ -1128,6 +1167,8 @@ fn main() {
             last_update_error: String::new(),
             fullscreen_hint_pending: false,
             fullscreen_hint_shown: false,
+            active,
+            last_render_sig: String::new(),
         };
         let _ = UI.set(Mutex::new(state));
         let start_visible = ui().lock().unwrap().cfg.overlay_enabled;
@@ -1146,8 +1187,6 @@ fn main() {
         copy_wide(&mut nid.szTip, if start_visible { "PCPulse FPS - overlay ativo" } else { "PCPulse FPS - overlay oculto" });
         Shell_NotifyIconW(NIM_ADD, &nid);
         set_tray_tip(hwnd_tray, hicon, start_visible);
-        SetTimer(hwnd_overlay, TIMER_RENDER, 250, None);
-        SetTimer(hwnd_overlay, TIMER_HOVER, 100, None);
         if args.iter().any(|a| a == "--updated") {
             tray_balloon(hwnd_tray, hicon, "PCPulse FPS atualizado", &format!("Você está na versão {}.", update::CURRENT));
         } else if args.iter().any(|a| a == "--update-failed") {

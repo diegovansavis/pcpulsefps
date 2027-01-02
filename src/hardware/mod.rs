@@ -6,6 +6,7 @@ pub mod pdh;
 pub mod smbios;
 
 use pdh::PdhQuery;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::FILETIME;
@@ -386,17 +387,19 @@ fn cpu_times() -> Option<(u64, u64, u64)> {
     Some((filetime_u64(&idle), filetime_u64(&kernel), filetime_u64(&user)))
 }
 
-/// Inicia a coleta em segundo plano (a cada 500 ms) e devolve o estado compartilhado.
-pub fn start_collector() -> Arc<Mutex<Sensors>> {
+/// Inicia a coleta em segundo plano (a cada 500 ms) e devolve o estado
+/// compartilhado. Com o overlay oculto na bandeja nao coleta nada:
+/// PDH/NVML a cada 500 ms sem ninguem olhando e peso a toa no PC.
+pub fn start_collector(active: Arc<AtomicBool>) -> Arc<Mutex<Sensors>> {
     let shared = Arc::new(Mutex::new(Sensors::default()));
     let out = shared.clone();
     let _ = std::thread::Builder::new()
         .name("pcpulse-sensors".into())
-        .spawn(move || collector_loop(out));
+        .spawn(move || collector_loop(out, active));
     shared
 }
 
-fn collector_loop(out: Arc<Mutex<Sensors>>) {
+fn collector_loop(out: Arc<Mutex<Sensors>>, active: Arc<AtomicBool>) {
     let nvml = nvml::Nvml::open();
     let info_gpu_vendor = gpu_vendor_from_registry();
     let has_nvml = nvml.is_some();
@@ -418,17 +421,30 @@ fn collector_loop(out: Arc<Mutex<Sensors>>) {
         None
     };
 
-    // Primeira coleta para os contadores de taxa/temperatura.
-    for q in [&q_clock, &q_temp].into_iter().flatten() {
-        q.collect();
-    }
-    if let Some(g) = &gpu_pdh {
-        g.query.collect();
-    }
-    let mut prev_times = cpu_times();
-    std::thread::sleep(Duration::from_millis(250));
+    let mut prev_times = None;
+    let mut primed = false;
 
     loop {
+        if !active.load(Ordering::SeqCst) {
+            // Oculto: dorme sem coletar e forca uma primeira coleta
+            // limpa ao voltar, para o uso de CPU nao virar pico falso.
+            primed = false;
+            prev_times = None;
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        if !primed {
+            // Primeira coleta para os contadores de taxa/temperatura.
+            for q in [&q_clock, &q_temp].into_iter().flatten() {
+                q.collect();
+            }
+            if let Some(g) = &gpu_pdh {
+                g.query.collect();
+            }
+            prev_times = cpu_times();
+            primed = true;
+            std::thread::sleep(Duration::from_millis(250));
+        }
         let start = std::time::Instant::now();
         let mut s = Sensors::default();
 
